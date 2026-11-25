@@ -1,17 +1,8 @@
 """Cross-check geometry-derived tile labels against pinned corpus counts.
 
-The label computation replaces the tile manifests' ``has_oocyte`` flag, so a silent
-change in it would quietly alter every downstream training label. This script recomputes
-the positive counts over all 77 cuts and compares them against values pinned from the
-corpus, at six coverage thresholds for both trained tile sizes and all three splits.
+Needs ``data/``, which not every checkout has, so it is a script, not a test.
 
-Needs the tiles and cuts under ``data/``, which is not synced to every checkout, so this
-is a script rather than part of the pytest suite.
-
-Usage
------
-    uv run coral-verify-tile-labels
-    uv run coral-verify-tile-labels --tile-sizes 512
+Usage: ``uv run coral-verify-tile-labels [--tile-sizes 512]``
 """
 
 from __future__ import annotations
@@ -32,18 +23,16 @@ from src.modeling.tile_labels import (
     oocyte_area_fractions_for_manifest,
 )
 
-# Pinned 2026-09-04 from the full 26-slide corpus, using make_valid to repair the 57% of
-# annotation rings that self-intersect. "centroid" is the manifest flag, kept alongside
-# to document how far the corrected label diverges from it.
+# Pinned 2026-09-04; re-pinned 2026-11-24 for canonical_geometry.
 EXPECTED: dict[tuple[int, str], dict[str, int]] = {
-    (512, "train"): {"n": 32521, "centroid": 1160, "gt0": 5607, "ge05": 5063,
-                     "ge10": 4786, "ge25": 4047, "ge50": 2944},
+    (512, "train"): {"n": 32521, "centroid": 1160, "gt0": 5605, "ge05": 5061,
+                     "ge10": 4785, "ge25": 4047, "ge50": 2942},
     (512, "val"): {"n": 7723, "centroid": 369, "gt0": 1389, "ge05": 1263,
                    "ge10": 1190, "ge25": 1006, "ge50": 696},
     (512, "test"): {"n": 3949, "centroid": 124, "gt0": 515, "ge05": 439,
                     "ge10": 394, "ge25": 292, "ge50": 197},
-    (1024, "train"): {"n": 8066, "centroid": 908, "gt0": 1896, "ge05": 1634,
-                      "ge10": 1487, "ge25": 1108, "ge50": 618},
+    (1024, "train"): {"n": 8066, "centroid": 908, "gt0": 1896, "ge05": 1633,
+                      "ge10": 1487, "ge25": 1108, "ge50": 617},
     (1024, "val"): {"n": 1932, "centroid": 269, "gt0": 491, "ge05": 427,
                     "ge10": 379, "ge25": 276, "ge50": 148},
     (1024, "test"): {"n": 879, "centroid": 101, "gt0": 175, "ge05": 135,
@@ -75,8 +64,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _count(args: argparse.Namespace) -> dict[tuple[int, str], collections.Counter]:
-    # Anchor every path the same way tile_labels does, so the script and the module can
-    # never end up reading two different copies of the corpus.
+    # Anchor paths exactly as tile_labels does.
     tiles_root = _resolve_repo_path(args.tiles_dir)
     cuts_root = _resolve_repo_path(args.cuts_dir)
     split_path = _resolve_repo_path(args.split_manifest)
@@ -92,8 +80,7 @@ def _count(args: argparse.Namespace) -> dict[tuple[int, str], collections.Counte
     for manifest_path in manifests:
         manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
         stem, cut = manifest["stem"], manifest["cut_name"]
-        # Hand over the manifest already parsed here: these files total ~636 MB and
-        # re-reading them is the dominant cost of this pass.
+        # Reuse the parse; manifests total ~636 MB.
         fractions = oocyte_area_fractions_for_manifest(
             manifest,
             cuts_root / stem / f"{cut}_annotations.geojson",
@@ -124,10 +111,7 @@ def _count(args: argparse.Namespace) -> dict[tuple[int, str], collections.Counte
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
 
-    # Check the request before spending the corpus pass on it. Silently dropping an
-    # unpinned size would report a pass over the sizes that happen to be pinned while
-    # the command line says otherwise -- the same vacuous green this tool exists to
-    # avoid, just harder to notice than the all-unpinned case.
+    # Refuse unpinned sizes rather than pass vacuously.
     pinned_sizes = sorted({size for size, _ in EXPECTED})
     unpinned = [size for size in args.tile_sizes if size not in pinned_sizes]
     if unpinned:
@@ -154,8 +138,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
     if not checked:
-        # Unreachable given the pre-flight check above, but a pass that verified nothing
-        # must never exit 0 from the one tool meant to catch silent label drift.
+        # Unreachable; never exit 0 having checked nothing.
         print(f"No pinned cells were checked for tile sizes {args.tile_sizes}.")
         return 2
     if mismatched:

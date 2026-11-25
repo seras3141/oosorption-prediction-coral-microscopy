@@ -20,8 +20,9 @@ Three traps this module exists to avoid, each of which understates coverage sile
   raises rather than returning an empty result when a GeoJSON has features it could
   not use.
 * 57% of these hand-drawn rings self-intersect. The usual ``buffer(0)`` repair keeps
-  only the correctly-oriented lobes and drops the rest -- 44% of one annotation in this
-  corpus -- so ``make_valid`` is used instead, which preserves the whole area.
+  only the correctly-oriented lobes and drops the rest. Polygons come from
+  :func:`src.data_preparation.annotation_geometry.canonical_geometry`, shared with the
+  YOLO export. A dropped annotation adds no coverage, so tiles under it are negative.
 * Overlapping annotations would double-count a tile's covered area. The geometries are
   unioned once per cut before measuring, so the parts are disjoint and their
   intersection areas can be summed.
@@ -37,25 +38,18 @@ import logging
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from shapely import make_valid
-from shapely.geometry import Polygon, box
+from shapely.geometry import box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
-from src.data_preparation.remap_annotations import _extract_ring_coords
+from src.data_preparation.annotation_geometry import BrokenOutlineError, canonical_geometry
 
 LOG = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_MIN_OOCYTE_AREA_FRACTION: float = 0.05
 FEATURE_COLLECTION = "FeatureCollection"
-POLYGONAL_TYPES = ("Polygon", "MultiPolygon")
-
-# Polygon() needs three distinct vertices and closes the ring itself. Rings arrive
-# unclosed from some sources, so this matches what generate_tiles.py accepts rather
-# than assuming a closing vertex is present.
-MIN_RING_COORDS: int = 3
 
 LABEL_POSITIVE = "positive"
 LABEL_AMBIGUOUS = "ambiguous"
@@ -65,9 +59,6 @@ LABEL_NEGATIVE = "negative"
 def load_annotation_polygons(annotations_geojson_path: str | Path) -> list[BaseGeometry]:
     """Load cut-local annotations as valid, non-degenerate polygonal geometries.
 
-    Rings are extracted with the same helper ``generate_tiles.py`` uses for centroid
-    assignment, so both labels are derived from identical geometry.
-
     Parameters
     ----------
     annotations_geojson_path : str or Path
@@ -76,22 +67,19 @@ def load_annotation_polygons(annotations_geojson_path: str | Path) -> list[BaseG
     Returns
     -------
     list of BaseGeometry
-        One geometry per usable annotation, in feature order. Usually a ``Polygon``,
-        but repairing a self-intersecting ring can split it, so a ``MultiPolygon`` is
-        also possible -- callers reaching for ``.exterior`` must handle both. Empty
-        only when the GeoJSON itself has no features.
+        One ``Polygon`` per usable annotation, in feature order. Empty only when the
+        GeoJSON itself has no features.
 
     Raises
     ------
     ValueError
         If the file is not a FeatureCollection, or if it has features but none of them
-        yielded a usable polygon -- the signature of the LineString trap described in
-        the module docstring, which would otherwise pass silently as "no oocytes here".
+        yielded a usable polygon; that would otherwise pass as "no oocytes here".
 
     Examples
     --------
-    >>> MIN_RING_COORDS
-    3
+    >>> FEATURE_COLLECTION
+    'FeatureCollection'
     """
     return [feature.polygon for feature in load_annotation_features(annotations_geojson_path)]
 
@@ -113,13 +101,24 @@ def load_annotation_features(annotations_geojson_path: str | Path) -> list[Annot
 
     features = geojson.get("features") or []
     annotation_features: list[AnnotationFeature] = []
+    broken = 0
     for feature_pos, feature in enumerate(features):
-        polygon = _polygon_from_feature(feature, path, feature_pos)
+        try:
+            polygon = _polygon_from_feature(feature, path, feature_pos)
+        except BrokenOutlineError as exc:
+            broken += 1
+            LOG.warning("%s feature %d dropped: %s", path.name, feature_pos, exc)
+            continue
         if polygon is not None:
             annotation_features.append(
                 AnnotationFeature(feature_pos, polygon, feature.get("properties") or {})
             )
 
+    if features and not annotation_features and broken:
+        raise ValueError(
+            f"{path} has {len(features)} feature(s): {broken} dropped as broken outlines, "
+            f"{len(features) - broken} unusable; fix the annotations or exclude the cut"
+        )
     if features and not annotation_features:
         raise ValueError(
             f"{path} has {len(features)} feature(s) but none yielded a usable polygon; "
@@ -287,13 +286,17 @@ def _polygon_from_feature(
     feature_pos: int,
 ) -> BaseGeometry | None:
     """Build a valid, positive-area polygonal geometry from one feature, or None."""
-    geometry = feature.get("geometry") or {}
+    geometry = feature.get("geometry")
+    if not isinstance(geometry, dict):
+        geometry = {}
     _reject_lossy_geometry(geometry, path, feature_pos)
     try:
-        coords = _extract_ring_coords(geometry)
+        return canonical_geometry(geometry)
+    except BrokenOutlineError:
+        raise
     except ValueError as exc:
         LOG.warning(
-            "%s feature %d (geometry %r) could not be read as a ring: %s; skipped",
+            "%s feature %d (geometry %r) skipped: %s",
             path.name,
             feature_pos,
             geometry.get("type"),
@@ -301,88 +304,26 @@ def _polygon_from_feature(
         )
         return None
 
-    if len(coords) < MIN_RING_COORDS:
-        LOG.warning(
-            "%s feature %d has %d coordinate(s), too few for a polygon; skipped",
-            path.name,
-            feature_pos,
-            len(coords),
-        )
-        return None
-
-    polygon = Polygon(coords)
-    if not polygon.is_valid:
-        # 57% of this corpus's hand-drawn rings self-intersect. buffer(0) is the usual
-        # idiom but it keeps only the correctly-oriented lobes and silently discards
-        # the rest -- up to 44% of a single annotation here -- which would understate
-        # coverage and flip tiles to negative, the exact error this module prevents.
-        # make_valid keeps the whole area, at the cost of sometimes returning a
-        # MultiPolygon or a GeometryCollection.
-        repaired = _polygonal_parts(make_valid(polygon))
-    else:
-        repaired = polygon
-
-    if repaired is None or repaired.is_empty or repaired.area <= 0.0:
-        LOG.warning(
-            "%s feature %d has zero polygonal area after repair; skipped",
-            path.name,
-            feature_pos,
-        )
-        return None
-    return repaired
-
 
 def _reject_lossy_geometry(
     geometry: dict[str, Any],
     path: Path,
     feature_pos: int,
 ) -> None:
-    """Refuse geometry whose area the shared ring extractor cannot represent.
-
-    ``_extract_ring_coords`` is reused so that this label and the manifest's centroid
-    label derive from identical geometry, but it keeps only a Polygon's first ring and
-    only a MultiPolygon's largest part. For a centroid that is immaterial; for an area
-    measurement it would over-count holes and under-count multi-part annotations.
-
-    This is a backstop, not the real defence, and it does not close the gap on the
-    normal pipeline. ``remap_annotations.py`` reduces each source annotation to a single
-    ring before writing the cut-local GeoJSON this function reads -- a source Polygon or
-    MultiPolygon is re-emitted as a single-ring Polygon -- so holes and extra parts are
-    already gone by the time the file reaches here and this check cannot fire on it. It
-    catches only a GeoJSON that did not come through remapping. Refusing the loss at its
-    source needs a guard in the remapping step; see the risks section of the M7a plan.
-
-    Today's corpus contains neither shape (1,129 LineStrings and 79 single-ring
-    Polygons, no MultiPolygons), so nothing is currently mis-measured either way.
-    """
+    """Refuse holes and multi-part geometry, which the centroid label reads differently."""
     geometry_type = geometry.get("type")
     coordinates = geometry.get("coordinates") or []
-    if geometry_type == "Polygon" and len(coordinates) > 1:
+    if geometry_type == "Polygon" and isinstance(coordinates, list) and len(coordinates) > 1:
         raise ValueError(
             f"{path.name} feature {feature_pos} is a Polygon with "
-            f"{len(coordinates) - 1} interior ring(s); measuring its area would ignore "
-            "the holes and overstate coverage"
+            f"{len(coordinates) - 1} interior ring(s); the centroid label ignores holes, "
+            "so the area and centroid labels would disagree"
         )
     if geometry_type == "MultiPolygon":
         raise ValueError(
-            f"{path.name} feature {feature_pos} is a MultiPolygon; measuring its area "
-            "would keep only the largest part and understate coverage"
+            f"{path.name} feature {feature_pos} is a MultiPolygon; the centroid label keeps "
+            "only the largest part, so the area and centroid labels would disagree"
         )
-
-
-def _polygonal_parts(geometry: BaseGeometry) -> BaseGeometry | None:
-    """Reduce a repaired geometry to its polygonal content.
-
-    ``make_valid`` can return a GeometryCollection mixing polygons with the degenerate
-    lines and points a self-touching ring collapses to. Only the polygonal parts carry
-    area, so the rest is dropped.
-    """
-    if geometry.geom_type in POLYGONAL_TYPES:
-        return geometry
-    if geometry.geom_type == "GeometryCollection":
-        parts = [part for part in geometry.geoms if part.geom_type in POLYGONAL_TYPES]
-        return unary_union(parts) if parts else None
-    return None
 
 
 def _check_same_cut(
