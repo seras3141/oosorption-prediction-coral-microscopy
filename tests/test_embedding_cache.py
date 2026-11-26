@@ -19,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import src.modeling.embedding_cache as embedding_cache
+import src.modeling.output_dirs as output_dirs
 import src.modeling.encoders as encoders
 from src.modeling.embedding_cache import (
     CachedEmbeddingDataset,
@@ -298,14 +299,14 @@ def test_a_failed_swap_keeps_the_previous_cache(
             raise OSError("simulated failure")
         real_replace(src, dst)
 
-    monkeypatch.setattr(embedding_cache.os, "replace", failing_replace)
+    monkeypatch.setattr(output_dirs.os, "replace", failing_replace)
     with pytest.raises(OSError, match="simulated"):
         build_cache(ENCODER, 512, path.parent.parent, batch_size=4, num_workers=0,
                     tiles=tiles.head(3), device="cpu")
     assert (path / "meta.json").read_text() == original
     assert load_cache(path, 512, ENCODER).meta["n_tiles"] == 6
 
-    monkeypatch.setattr(embedding_cache.os, "replace", real_replace)
+    monkeypatch.setattr(output_dirs.os, "replace", real_replace)
     build_cache(ENCODER, 512, path.parent.parent, batch_size=4, num_workers=0,
                 tiles=tiles.head(3), device="cpu")
     assert load_cache(path, 512, ENCODER).meta["n_tiles"] == 3
@@ -510,7 +511,7 @@ def test_a_failed_swap_keeps_the_staged_cache_only_when_nothing_else_is_in_place
     def fail(staging, out_dir):
         raise OSError("quota")
 
-    monkeypatch.setattr(embedding_cache, "_swap_into_place", fail)
+    monkeypatch.setattr(embedding_cache, "swap_into_place", fail)
 
     with pytest.raises(OSError, match="quota"):
         build()
@@ -530,7 +531,7 @@ def test_overwrite_replaces_a_stale_file_left_at_the_output_path(tmp_path: Path,
     staging.mkdir()
     (staging / "predictions.csv").write_text("new", encoding="utf-8")
 
-    embedding_cache._swap_into_place(staging, out_dir)
+    output_dirs.swap_into_place(staging, out_dir)
 
     assert (out_dir / "predictions.csv").read_text(encoding="utf-8") == "new"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["cv1"]
@@ -546,7 +547,7 @@ def test_overwrite_refuses_a_symbolic_link_at_the_output_path(tmp_path: Path) ->
     staging.mkdir()
 
     with pytest.raises(FileExistsError, match="symbolic link"):
-        embedding_cache._swap_into_place(staging, out_dir)
+        output_dirs.swap_into_place(staging, out_dir)
     assert (target / "keep.csv").read_text(encoding="utf-8") == "old"
 
 
@@ -558,7 +559,7 @@ def test_a_stale_backup_link_is_removed_without_touching_its_target(tmp_path: Pa
     staging = tmp_path / "staging"
     staging.mkdir()
 
-    embedding_cache._swap_into_place(staging, tmp_path / "cv1")
+    output_dirs.swap_into_place(staging, tmp_path / "cv1")
 
     assert (target / "keep.csv").read_text(encoding="utf-8") == "old"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["cv1", "elsewhere"]
@@ -570,17 +571,17 @@ def test_a_failed_move_does_not_restore_a_stale_backup(tmp_path: Path, monkeypat
     (previous / "predictions.csv").write_text("stale", encoding="utf-8")
     staging = tmp_path / "staging"
     staging.mkdir()
-    real_replace = embedding_cache.os.replace
+    real_replace = output_dirs.os.replace
 
     def replace(source, destination):
         if Path(source) == staging:
             raise OSError("quota")
         real_replace(source, destination)
 
-    monkeypatch.setattr(embedding_cache.os, "replace", replace)
+    monkeypatch.setattr(output_dirs.os, "replace", replace)
 
     with pytest.raises(OSError, match="quota"):
-        embedding_cache._swap_into_place(staging, tmp_path / "cv1")
+        output_dirs.swap_into_place(staging, tmp_path / "cv1")
     assert not (tmp_path / "cv1").exists()
     assert (previous / "predictions.csv").read_text(encoding="utf-8") == "stale"
 
