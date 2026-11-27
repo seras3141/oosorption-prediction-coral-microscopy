@@ -202,6 +202,16 @@ def synthetic_scorable_tiles(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(module, "scorable_tile_ids", _synthetic_scorable)
 
 
+def test_scored_rows_leave_out_flagged_ambiguous_tiles_and_keep_old_files_whole() -> None:
+    from src.modeling.cross_validation import scored_prediction_rows
+
+    new = pd.DataFrame({"tile_id": ["a", "b"], "is_ambiguous": [False, True]})
+    old = pd.DataFrame({"tile_id": ["a", "b"]})
+
+    assert list(scored_prediction_rows(new)["tile_id"]) == ["a"]
+    assert list(scored_prediction_rows(old)["tile_id"]) == ["a", "b"]
+
+
 def test_coverage_counts_each_held_out_tile_once() -> None:
     held_out = {f: _predictions(f).query("split == 'test'") for f in (1, 2)}
     assert check_coverage(held_out, expected_tile_ids=SYNTHETIC_TILE_IDS) == 16
@@ -249,6 +259,47 @@ def test_aggregate_over_every_fold(tmp_path: Path) -> None:
     assert results["summary"]["auprc_lift"]["mean"] == pytest.approx(0.8 / 0.25)
     assert "not a confidence interval" in results["summary"]["note"]
     assert "confidence_interval_95" not in json.dumps(results["summary"])
+
+
+@pytest.mark.usefixtures("synthetic_scorable_tiles")
+def test_aggregate_leaves_flagged_ambiguous_predictions_out_of_coverage(tmp_path: Path) -> None:
+    fold_results = _fold_results(tmp_path)
+    for fold, results in fold_results.items():
+        predictions = _predictions(fold).assign(is_ambiguous=False)
+        extra = predictions.loc[predictions["split"] == "test"].head(1).assign(
+            tile_id=lambda frame: frame["tile_id"] + "_ambiguous", label="ambiguous",
+            is_ambiguous=True)
+        pd.concat([predictions, extra]).to_csv(results["predictions_path"], index=False)
+
+    results = aggregate(TrainingConfig(), _fold_manifest(), fold_results)
+
+    assert results["n_tiles_held_out"] == 16
+
+
+def test_an_ambiguous_flag_other_than_true_or_false_is_refused() -> None:
+    from src.modeling.cross_validation import scored_prediction_rows
+
+    text = pd.DataFrame({"tile_id": ["a", "b"], "is_ambiguous": ["False", "True"]})
+    blank = pd.DataFrame({"tile_id": ["a", "b"], "is_ambiguous": [False, None]})
+
+    assert list(scored_prediction_rows(text)["tile_id"]) == ["a"]
+    with pytest.raises(ValueError, match="other than True and False"):
+        scored_prediction_rows(blank)
+
+
+@pytest.mark.usefixtures("synthetic_scorable_tiles")
+def test_an_ambiguous_tile_held_out_by_two_folds_is_refused(tmp_path: Path) -> None:
+    fold_results = _fold_results(tmp_path)
+    shared = pd.DataFrame([{"tile_id": "shared_ambiguous", "stem": "CHN_A_1_1-2", "split": "test",
+                            "label": "ambiguous", "prob": 0.5, "is_ambiguous": True}])
+    for fold, results in fold_results.items():
+        predictions = _predictions(fold).assign(is_ambiguous=False)
+        stem = predictions.loc[predictions["split"] == "test", "stem"].iloc[0]
+        pd.concat([predictions, shared.assign(stem=stem)]).to_csv(results["predictions_path"],
+                                                                index=False)
+
+    with pytest.raises(ValueError, match="held out by more than one fold"):
+        aggregate(TrainingConfig(), _fold_manifest(), fold_results)
 
 
 @pytest.mark.usefixtures("synthetic_scorable_tiles")

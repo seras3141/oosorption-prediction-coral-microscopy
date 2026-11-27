@@ -20,6 +20,7 @@ from src.modeling.cross_validation import (
     check_coverage,
     check_fold_isolation,
     load_fold_manifest,
+    scored_prediction_rows,
 )
 from src.modeling.evaluate_tile_classifier import _predict, _restore_model
 from src.modeling.output_dirs import publish_directory, refuse_existing
@@ -120,12 +121,19 @@ def check_matches_saved_predictions(fold_run: FoldRun, held_out: pd.DataFrame) -
     """Refuse a held-out set differing from the run's beyond the ambiguous band."""
     saved = fold_run.saved_held_out
     saved_ids = set(saved["tile_id"])
+    scored_ids = set(scored_prediction_rows(saved)["tile_id"])
     held_ids = set(held_out["tile_id"])
-    missing = sorted(saved_ids - held_ids)
+    missing = sorted(scored_ids - held_ids)
     if missing:
         raise ValueError(
             f"fold {fold_run.fold}: {len(missing)} tile(s) the run scored are not held out "
             f"now, e.g. {missing[:3]}"
+        )
+    missing_ambiguous = sorted(saved_ids - scored_ids - held_ids)
+    if missing_ambiguous:
+        raise ValueError(
+            f"fold {fold_run.fold}: {len(missing_ambiguous)} ambiguous tile(s) the run saved are "
+            f"not held out now, e.g. {missing_ambiguous[:3]}"
         )
     extra = held_out.loc[~held_out["tile_id"].isin(saved_ids)]
     unscored = extra.loc[~extra["is_ambiguous"]]
@@ -134,7 +142,7 @@ def check_matches_saved_predictions(fold_run: FoldRun, held_out: pd.DataFrame) -
             f"fold {fold_run.fold}: {len(unscored)} held-out tile(s) outside the ambiguous "
             f"band were never scored by the run, e.g. {sorted(unscored['tile_id'])[:3]}"
         )
-    scored_ambiguous = held_out.loc[held_out["tile_id"].isin(saved_ids) & held_out["is_ambiguous"]]
+    scored_ambiguous = held_out.loc[held_out["tile_id"].isin(scored_ids) & held_out["is_ambiguous"]]
     if len(scored_ambiguous):
         raise ValueError(
             f"fold {fold_run.fold}: {len(scored_ambiguous)} tile(s) the run scored are "
@@ -232,21 +240,42 @@ def check_reproduces_saved_predictions(fold_run: FoldRun, held_out: pd.DataFrame
     return largest
 
 
+def saved_ambiguous_tiles(fold_run: FoldRun) -> bool:
+    """Whether the run saved every ambiguous held-out tile, flagged in ``is_ambiguous``."""
+    saved = fold_run.saved_held_out
+    if fold_run.n_ambiguous_held_out == 0:
+        return True
+    return ("is_ambiguous" in saved
+            and len(saved) - len(scored_prediction_rows(saved)) == fold_run.n_ambiguous_held_out)
+
+
+def needs_prediction(fold_run: FoldRun, held_out: pd.DataFrame) -> bool:
+    """Whether some held-out tile of the fold has no saved probability."""
+    return not set(held_out["tile_id"]) <= set(saved_held_out_probabilities(fold_run).dropna().index)
+
+
 def predict_held_out_tiles(cv_run: CvRun, held_out: dict[int, pd.DataFrame],
-                           device: torch.device, num_workers: int
+                           device: torch.device | None, num_workers: int
                            ) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
-    """Score every held-out tile with its fold's model, checked against the saved run."""
+    """Score every held-out tile, from saved probabilities when they cover the fold."""
     frames = []
     records = []
     for fold_run in cv_run.folds:
         frame = held_out[fold_run.fold]
-        probabilities = predict_fold(fold_run, frame, device, num_workers)
-        if not np.isfinite(probabilities).all():
-            raise ValueError(
-                f"fold {fold_run.fold}: the model returned "
-                f"{int((~np.isfinite(probabilities)).sum())} non-finite probabilities"
-            )
-        largest = check_reproduces_saved_predictions(fold_run, frame, probabilities)
+        predicted = needs_prediction(fold_run, frame)
+        if predicted:
+            if device is None:
+                raise ValueError(f"fold {fold_run.fold} needs predicting, but no device was given")
+            probabilities = predict_fold(fold_run, frame, device, num_workers)
+            if not np.isfinite(probabilities).all():
+                raise ValueError(
+                    f"fold {fold_run.fold}: the model returned "
+                    f"{int((~np.isfinite(probabilities)).sum())} non-finite probabilities"
+                )
+            largest = check_reproduces_saved_predictions(fold_run, frame, probabilities)
+        else:
+            probabilities = frame["tile_id"].map(saved_held_out_probabilities(fold_run)).to_numpy()
+            largest = None
         saved = frame["tile_id"].map(saved_held_out_probabilities(fold_run))
         frames.append(frame.assign(
             fold=fold_run.fold, run_id=fold_run.run_id,
@@ -269,6 +298,7 @@ def predict_held_out_tiles(cv_run: CvRun, held_out: dict[int, pd.DataFrame],
             "n_tiles": int(len(frame)),
             "n_ambiguous": int(frame["is_ambiguous"].sum()),
             "held_out_tile_list_sha256": held_out_tile_list_sha256(frame),
+            "predicted": predicted,
             "max_reproduction_difference": largest,
         })
     predictions = pd.concat(frames, ignore_index=True).loc[:, list(OUTPUT_COLUMNS)]
@@ -339,17 +369,17 @@ def run_held_out_predictions(cv_results_path: str | Path,
                              device: str = "cuda", num_workers: int = 0,
                              overwrite: bool = False) -> Path:
     """Check, predict and write every held-out tile of one CV run."""
-    torch_device = torch.device(device)
-    if torch_device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError(
-            "no GPU is available. A run evaluated on GPU fails the reproduction check when "
-            "scored on CPU; pass device='cpu' only for a run evaluated on CPU"
-        )
     cv_run = load_cv_run(cv_results_path)
     refuse_existing(output_dir_for(cv_run, output_root), overwrite)
+    if not all(saved_ambiguous_tiles(fold_run) for fold_run in cv_run.folds):
+        _require_device(device)
     held_out = collect_held_out_tiles(cv_run)
+    torch_device = None
+    if any(needs_prediction(fold_run, held_out[fold_run.fold]) for fold_run in cv_run.folds):
+        torch_device = _require_device(device)
     predictions, records = predict_held_out_tiles(cv_run, held_out, torch_device, num_workers)
-    return write_held_out_predictions(cv_run, predictions, records, str(torch_device),
+    return write_held_out_predictions(cv_run, predictions, records,
+                                      str(torch_device) if torch_device else "none",
                                       output_root, overwrite)
 
 
@@ -361,6 +391,16 @@ def _load_checkpoint(path: Path, expected_sha256: str | None = None
         raise ValueError(f"{path} has changed since its run was checked")
     # Primitives-only config allows weights_only loading.
     return torch.load(io.BytesIO(data), map_location="cpu", weights_only=True), digest
+
+
+def _require_device(device: str) -> torch.device:
+    torch_device = torch.device(device)
+    if torch_device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(
+            "no GPU is available. A run evaluated on GPU fails the reproduction check "
+            "when scored on CPU; pass device='cpu' only for a run evaluated on CPU"
+        )
+    return torch_device
 
 
 def _device_details(device: str) -> dict[str, Any]:
