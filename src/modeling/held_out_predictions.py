@@ -37,6 +37,8 @@ DEFAULT_OUTPUT_ROOT = "data/tile_classifier_cv/held_out_predictions"
 REPRODUCTION_TOLERANCE = 1e-3
 OUTPUT_COLUMNS = ("tile_id", "stem", "cut_name", "tile_size", "fold", "run_id", "label",
                   "oocyte_area_fraction", "is_ambiguous", "prob", "prob_source")
+COVERAGE_DIGITS = 9
+HASHED_TILE_COLUMNS = ("tile_id", "png_path", "label", "oocyte_area_fraction", "is_ambiguous")
 PROB_SAVED = "saved"
 PROB_RECOMPUTED = "recomputed"
 # Coverage round-trips through CSV as decimal text.
@@ -270,10 +272,23 @@ def predict_held_out_tiles(cv_run: CvRun, held_out: dict[int, pd.DataFrame],
             "scoring_area_fraction": fold_run.scoring_area_fraction,
             "n_tiles": int(len(frame)),
             "n_ambiguous": int(frame["is_ambiguous"].sum()),
+            "held_out_tile_list_sha256": held_out_tile_list_sha256(frame),
             "max_reproduction_difference": largest,
         })
     predictions = pd.concat(frames, ignore_index=True).loc[:, list(OUTPUT_COLUMNS)]
     return predictions, records
+
+
+def held_out_tile_list_sha256(held_out: pd.DataFrame) -> str:
+    """Digest of the held-out tile list (ids, paths, labels, coverage), not of the images."""
+    rows = held_out.loc[:, list(HASHED_TILE_COLUMNS)].sort_values(list(HASHED_TILE_COLUMNS),
+                                                                   kind="stable")
+    records = [[tile_id, png_path, label,
+                None if pd.isna(coverage) else round(float(coverage), COVERAGE_DIGITS),
+                bool(is_ambiguous)]
+               for tile_id, png_path, label, coverage, is_ambiguous
+               in rows.itertuples(index=False, name=None)]
+    return hashlib.sha256(json.dumps(records).encode("utf-8")).hexdigest()
 
 
 def output_dir_for(cv_run: CvRun, output_root: str | Path = DEFAULT_OUTPUT_ROOT) -> Path:
@@ -332,7 +347,8 @@ def write_held_out_predictions(cv_run: CvRun, predictions: pd.DataFrame,
             try:
                 os.rename(staging, out_dir)
             except OSError as exc:
-                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR) and (
+                        out_dir.exists() or out_dir.is_symlink()):
                     raise FileExistsError(
                         f"{out_dir} came to exist while this run was predicting"
                     ) from exc
@@ -383,6 +399,8 @@ def _device_details(device: str) -> dict[str, Any]:
 
 
 def _refuse_existing(out_dir: Path, overwrite: bool) -> None:
+    if out_dir.is_symlink():
+        raise FileExistsError(f"{out_dir} is a symbolic link; refusing to write there")
     if out_dir.exists() and not overwrite:
         raise FileExistsError(
             f"{out_dir} already exists; pass overwrite=True (--overwrite) to replace it"

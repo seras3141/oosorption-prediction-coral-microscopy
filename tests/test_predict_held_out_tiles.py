@@ -114,3 +114,17 @@ def test_overwrite_lets_a_batch_with_existing_outputs_run(
                                  "--overwrite"])
 
     assert [path for path, _ in run_calls] == [a, b]
+
+
+@pytest.mark.parametrize("overwrite", [[], ["--overwrite"]])
+def test_a_linked_output_anywhere_in_the_batch_is_refused_before_any_run(
+    tmp_path: Path, run_calls: list, overwrite: list
+) -> None:
+    a, b = _cv_results(tmp_path, "a"), _cv_results(tmp_path, "b")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "b").symlink_to(tmp_path / "missing")
+
+    with pytest.raises(FileExistsError, match="is a symbolic link"):
+        predict_held_out_tiles.main(["--cv-results", a, b, "--output-root", str(tmp_path / "out"),
+                                     *overwrite])
+    assert run_calls == []

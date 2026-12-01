@@ -479,3 +479,118 @@ def test_a_config_made_before_its_cache_existed_is_refused(tmp_path: Path, stub_
                 tiles=_tiles(tmp_path, 512), device="cpu")
     with pytest.raises(ValueError, match="created before its embedding cache existed"):
         load_config_cache(config)
+
+
+def test_a_linked_cache_directory_is_refused_before_encoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loaded = []
+    monkeypatch.setattr(encoders, "load_encoder", lambda *a, **k: loaded.append(a) or None)
+    out_dir = embedding_cache.cache_dir(ENCODER, 512, tmp_path / "cache")
+    out_dir.parent.mkdir(parents=True)
+    (tmp_path / "elsewhere").mkdir()
+    out_dir.symlink_to(tmp_path / "elsewhere")
+
+    with pytest.raises(FileExistsError, match="symbolic link"):
+        build_cache(ENCODER, 512, tmp_path / "cache", tiles=_tiles(tmp_path, 512), device="cpu")
+    assert not loaded
+
+
+@pytest.mark.parametrize("existing_cache", [True, False])
+def test_a_failed_swap_keeps_the_staged_cache_only_when_nothing_else_is_in_place(
+    tmp_path: Path, stub_encoder, monkeypatch: pytest.MonkeyPatch, existing_cache: bool
+) -> None:
+    def build():
+        return build_cache(ENCODER, 512, tmp_path / "cache", batch_size=4, num_workers=0,
+                           tiles=_tiles(tmp_path, 512), device="cpu")
+
+    if existing_cache:
+        build()
+
+    def fail(staging, out_dir):
+        raise OSError("quota")
+
+    monkeypatch.setattr(embedding_cache, "_swap_into_place", fail)
+
+    with pytest.raises(OSError, match="quota"):
+        build()
+    assert bool(list((tmp_path / "cache").rglob("*.partial"))) is not existing_cache
+
+
+@pytest.mark.parametrize("stale_at", ["out_dir", "previous"])
+def test_overwrite_replaces_a_stale_file_left_at_the_output_path(tmp_path: Path, stale_at) -> None:
+    out_dir = tmp_path / "cv1"
+    previous = tmp_path / "cv1.previous"
+    if stale_at == "out_dir":
+        out_dir.write_text("stale", encoding="utf-8")
+    else:
+        out_dir.mkdir()
+        previous.write_text("stale", encoding="utf-8")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    (staging / "predictions.csv").write_text("new", encoding="utf-8")
+
+    embedding_cache._swap_into_place(staging, out_dir)
+
+    assert (out_dir / "predictions.csv").read_text(encoding="utf-8") == "new"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["cv1"]
+
+
+def test_overwrite_refuses_a_symbolic_link_at_the_output_path(tmp_path: Path) -> None:
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "keep.csv").write_text("old", encoding="utf-8")
+    out_dir = tmp_path / "cv1"
+    out_dir.symlink_to(target)
+    staging = tmp_path / "staging"
+    staging.mkdir()
+
+    with pytest.raises(FileExistsError, match="symbolic link"):
+        embedding_cache._swap_into_place(staging, out_dir)
+    assert (target / "keep.csv").read_text(encoding="utf-8") == "old"
+
+
+def test_a_stale_backup_link_is_removed_without_touching_its_target(tmp_path: Path) -> None:
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "keep.csv").write_text("old", encoding="utf-8")
+    (tmp_path / "cv1.previous").symlink_to(target)
+    staging = tmp_path / "staging"
+    staging.mkdir()
+
+    embedding_cache._swap_into_place(staging, tmp_path / "cv1")
+
+    assert (target / "keep.csv").read_text(encoding="utf-8") == "old"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["cv1", "elsewhere"]
+
+
+def test_a_failed_move_does_not_restore_a_stale_backup(tmp_path: Path, monkeypatch) -> None:
+    previous = tmp_path / "cv1.previous"
+    previous.mkdir()
+    (previous / "predictions.csv").write_text("stale", encoding="utf-8")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    real_replace = embedding_cache.os.replace
+
+    def replace(source, destination):
+        if Path(source) == staging:
+            raise OSError("quota")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(embedding_cache.os, "replace", replace)
+
+    with pytest.raises(OSError, match="quota"):
+        embedding_cache._swap_into_place(staging, tmp_path / "cv1")
+    assert not (tmp_path / "cv1").exists()
+    assert (previous / "predictions.csv").read_text(encoding="utf-8") == "stale"
+
+
+def test_a_stale_partial_file_does_not_stop_a_build(tmp_path: Path, stub_encoder) -> None:
+    out_dir = embedding_cache.cache_dir(ENCODER, 512, tmp_path / "cache")
+    out_dir.parent.mkdir(parents=True)
+    out_dir.with_name(out_dir.name + ".partial").write_text("stale", encoding="utf-8")
+
+    path = build_cache(ENCODER, 512, tmp_path / "cache", batch_size=4, num_workers=0,
+                       tiles=_tiles(tmp_path, 512), device="cpu")
+
+    assert path == out_dir and not list(out_dir.parent.glob("*.partial"))

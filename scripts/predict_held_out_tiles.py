@@ -53,6 +53,10 @@ def check_outputs(cv_results: list[str], output_root: str, overwrite: bool) -> N
     repeated = sorted(str(d) for d, n in Counter(d for _, d in out_dirs).items() if n > 1)
     if repeated:
         raise ValueError(f"more than one --cv-results writes to {', '.join(repeated)}")
+    linked = [path for path, out_dir in out_dirs if out_dir.is_symlink()]
+    if linked:
+        raise FileExistsError(f"the output for {', '.join(linked)} is a symbolic link; "
+                              "remove it or choose another --output-root")
     existing = [path for path, out_dir in out_dirs if out_dir.exists()]
     if existing and not overwrite:
         raise FileExistsError(

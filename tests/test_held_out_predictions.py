@@ -27,6 +27,7 @@ from src.modeling.held_out_predictions import (
     check_held_out_coverage,
     check_reproduces_saved_predictions,
     collect_held_out_tiles,
+    held_out_tile_list_sha256,
     load_cv_run,
     predict_fold,
     predict_held_out_tiles,
@@ -65,6 +66,7 @@ def _index(held_out: int) -> pd.DataFrame:
             rows.append({"tile_id": f"{stem}_{suffix}", "stem": stem, "cut_name": f"{stem}_cut000",
                          "tile_size": 512, "oocyte_area_fraction": TILE_COVERAGE[suffix],
                          "label": label, "is_ambiguous": label == "ambiguous",
+                         "png_path": f"data/tiles/{stem}/{stem}_{suffix}.png",
                          "split": _split(held_out, stem)})
     return pd.DataFrame(rows)
 
@@ -542,6 +544,8 @@ def test_provenance_records_the_run_its_models_and_the_reproduction_gap(
     assert folds[1]["max_reproduction_difference"] == pytest.approx(5e-4)
     assert folds[2]["max_reproduction_difference"] == 0.0
     assert (folds[1]["n_tiles"], folds[1]["n_ambiguous"]) == (6, 2)
+    held_out = _index(1).loc[lambda frame: frame["split"] == "test"]
+    assert folds[1]["held_out_tile_list_sha256"] == held_out_tile_list_sha256(held_out)
 
 
 def test_ambiguous_tiles_reach_the_model_without_their_label(
@@ -825,3 +829,50 @@ def test_a_cv_run_id_that_is_not_a_plain_name_is_refused(
     with pytest.raises(ValueError, match="not a plain name"):
         run_held_out_predictions(run_files.cv_results_path, output_root=run_files.root / "out",
                                  device="cpu")
+
+
+def test_the_held_out_digest_ignores_row_order_but_not_any_hashed_column() -> None:
+    held_out = _index(1).loc[lambda frame: frame["split"] == "test"]
+    digest = held_out_tile_list_sha256(held_out)
+
+    assert held_out_tile_list_sha256(held_out.iloc[::-1]) == digest
+    assert held_out_tile_list_sha256(
+        held_out.assign(oocyte_area_fraction=held_out["oocyte_area_fraction"] + 1e-15)) == digest
+    for changed in (held_out.assign(label=held_out["label"].replace({"ambiguous": "negative"})),
+                    held_out.assign(png_path="elsewhere.png"),
+                    held_out.assign(oocyte_area_fraction=held_out["oocyte_area_fraction"] + 0.01),
+                    held_out.assign(is_ambiguous=~held_out["is_ambiguous"]),
+                    held_out.assign(tile_id=held_out["tile_id"] + "_x"),
+                    held_out.iloc[1:]):
+        assert held_out_tile_list_sha256(changed) != digest
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_a_dangling_link_at_the_output_path_is_refused_before_predicting(
+    run_files: CvRunFiles, index_calls: list[dict], monkeypatch: pytest.MonkeyPatch, overwrite
+) -> None:
+    stub = StubPrediction(monkeypatch)
+    out_root = run_files.root / "out"
+    out_root.mkdir()
+    (out_root / "cv1").symlink_to(run_files.root / "missing")
+
+    with pytest.raises(FileExistsError, match="symbolic link"):
+        run_held_out_predictions(run_files.cv_results_path, output_root=out_root, device="cpu",
+                                 overwrite=overwrite)
+    assert not stub.predicted
+
+
+def test_a_rename_failing_on_a_parent_is_not_reported_as_an_existing_output(
+    run_files: CvRunFiles, index_calls: list[dict], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+
+    def fail(*args):
+        raise NotADirectoryError(errno.ENOTDIR, "parent is not a directory")
+
+    monkeypatch.setattr(held_out_predictions.os, "rename", fail)
+    cv_run = load_cv_run(run_files.cv_results_path)
+
+    with pytest.raises(NotADirectoryError, match="parent is not a directory"):
+        write_held_out_predictions(cv_run, pd.DataFrame({"is_ambiguous": [False]}), [], "cpu",
+                                   output_root=run_files.root / "out")
