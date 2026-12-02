@@ -88,19 +88,32 @@ def tile_manifest_sha256(relative_paths: list[str]) -> dict[str, str]:
 
 def _swap_into_place(staging: Path, out_dir: Path) -> None:
     """Replace ``out_dir`` with ``staging``, restoring the old cache if the move fails."""
+    if out_dir.is_symlink():
+        raise FileExistsError(f"{out_dir} is a symbolic link; refusing to replace it")
     previous = out_dir.with_name(out_dir.name + ".previous")
-    if out_dir.exists():
-        if previous.exists():
-            shutil.rmtree(previous)
+    moved_aside = out_dir.exists()
+    if moved_aside:
+        _remove(previous)
         os.replace(out_dir, previous)
     try:
         os.replace(staging, out_dir)
     except OSError:
-        if previous.exists():
+        if moved_aside:
             os.replace(previous, out_dir)
         raise
-    if previous.exists():
-        shutil.rmtree(previous)
+    _remove(previous)
+
+
+def _lexists(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _remove(path: Path) -> None:
+    """Delete a directory tree, or a file or link, if anything is there."""
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    elif _lexists(path):
+        path.unlink()
 
 
 def local_encoder_revision(encoder_name: str) -> str | None:
@@ -138,6 +151,9 @@ def build_cache(
     frame = cache_tiles(tile_size) if tiles is None else tiles.reset_index(drop=True)
     manifests = tile_manifest_stats(frame)
     manifest_hashes = tile_manifest_sha256(list(manifests))
+    out_dir = cache_dir(encoder_name, tile_size, root)
+    if out_dir.is_symlink():
+        raise FileExistsError(f"{out_dir} is a symbolic link; refusing to replace it")
     model = load_encoder(encoder_name=encoder_name, tile_size=tile_size)
     spec = encoder_spec(encoder_name)
     target = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -150,10 +166,8 @@ def build_cache(
     )
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
 
-    out_dir = cache_dir(encoder_name, tile_size, root)
     staging = out_dir.with_name(out_dir.name + ".partial")
-    if staging.exists():
-        shutil.rmtree(staging)
+    _remove(staging)
     staging.mkdir(parents=True)
 
     n_sub = 4 if model.pools_sub_tiles else 1
@@ -204,7 +218,12 @@ def build_cache(
         raise ValueError(
             f"tile manifests changed while the cache was built; {out_dir} was left as it was"
         )
-    _swap_into_place(staging, out_dir)
+    try:
+        _swap_into_place(staging, out_dir)
+    except BaseException:
+        if _lexists(out_dir):
+            _remove(staging)
+        raise
     LOG.info("Wrote %s (%d tiles x %d x %d)", out_dir, len(frame), n_sub, model.embedding_dim)
     return out_dir
 
