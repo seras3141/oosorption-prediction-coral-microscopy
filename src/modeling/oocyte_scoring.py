@@ -98,11 +98,20 @@ def cell_grid(manifest: dict[str, Any], tile_size: int) -> CellGrid:
             )
         if not (tile["row"] < grid.n_rows and tile["col"] < grid.n_cols):
             raise ValueError(f"{manifest['cut_name']}: tile {tile['tile_id']} is outside the cut")
-        for end, extent, pad in (("x1", grid.width, "pad_right"), ("y1", grid.height, "pad_bottom")):
-            if local[end] > extent or (tile.get(pad, 0) > 0 and local[end] != extent):
+        for start, end, extent, pad in (("x0", "x1", grid.width, "pad_right"),
+                                        ("y0", "y1", grid.height, "pad_bottom")):
+            expected_end = min(local[start] + tile_size, extent)
+            expected_pad = tile_size - (expected_end - local[start])
+            if local[end] != expected_end:
                 raise ValueError(
                     f"{manifest['cut_name']}: tile {tile['tile_id']} ends at {end}={local[end]}, "
-                    f"but the manifest's cut is {extent} px; the image was tiled at another size"
+                    f"not {expected_end} in the manifest's {extent} px cut; the image was tiled "
+                    "at another size"
+                )
+            if tile.get(pad, 0) != expected_pad:
+                raise ValueError(
+                    f"{manifest['cut_name']}: tile {tile['tile_id']} has {pad}="
+                    f"{tile.get(pad, 0)}, but its box needs {expected_pad}"
                 )
     return grid
 

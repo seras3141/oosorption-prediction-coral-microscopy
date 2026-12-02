@@ -268,18 +268,34 @@ def test_a_tile_listed_beyond_the_cut_is_refused() -> None:
         cell_grid(manifest, TILE)
 
 
-@pytest.mark.parametrize("change", ["narrower_image", "wider_image"])
+@pytest.mark.parametrize("change", ["narrower_image", "wider_image", "short_interior_tile",
+                                    "short_interior_row"])
 def test_tiles_cut_from_an_image_of_another_size_are_refused(change: str) -> None:
     manifest = _manifest()
     edge = next(t for t in manifest["tiles"] if t["tile_id"] == "t_r0_c3")
+    interior = next(t for t in manifest["tiles"] if t["tile_id"] == "t_r1_c1")
     if change == "narrower_image":
         edge["cut_local_bbox"]["x1"] = 28
         edge["pad_right"] = TILE - (28 - 24)
-    else:
+    elif change == "wider_image":
         edge["cut_local_bbox"]["x1"] = 34
         edge["pad_right"] = 0
+    elif change == "short_interior_tile":
+        interior["cut_local_bbox"]["x1"] -= 3
+    else:
+        interior["cut_local_bbox"]["y1"] -= 3
 
     with pytest.raises(ValueError, match="tiled at another size"):
+        cell_grid(manifest, TILE)
+
+
+@pytest.mark.parametrize(("tile_id", "pad"), [("t_r0_c3", "pad_right"), ("t_r2_c0", "pad_bottom")])
+def test_padding_that_disagrees_with_its_box_is_refused(tile_id: str, pad: str) -> None:
+    manifest = _manifest()
+    tile = next(t for t in manifest["tiles"] if t["tile_id"] == tile_id)
+    tile[pad] += 1
+
+    with pytest.raises(ValueError, match=f"has {pad}=.*but its box needs"):
         cell_grid(manifest, TILE)
 
 
