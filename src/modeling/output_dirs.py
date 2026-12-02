@@ -66,8 +66,11 @@ def publish_directory(out_dir: Path, write: Callable[[Path], None], overwrite: b
             try:
                 os.rename(staging, out_dir)
             except OSError as exc:
-                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR) and path_exists(out_dir):
-                    raise FileExistsError(f"{out_dir} came to exist while this run was writing") from exc
+                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOTDIR) and (
+                        path_exists(out_dir)):
+                    raise FileExistsError(
+                        f"{out_dir} came to exist while this run was writing"
+                    ) from exc
                 raise
     finally:
         if staging.exists():

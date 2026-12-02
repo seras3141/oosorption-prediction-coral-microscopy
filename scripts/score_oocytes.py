@@ -59,7 +59,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def check_outputs(held_out_dirs: list[str], output_root: str, overwrite: bool) -> None:
-    """Refuse duplicate and, without overwrite, existing outputs before any scoring."""
+    """Refuse duplicate and linked outputs, and without overwrite existing ones, before scoring."""
     out_dirs = []
     for held_out in held_out_dirs:
         provenance = json.loads((_resolve_repo_path(held_out) / "provenance.json")
@@ -68,6 +68,10 @@ def check_outputs(held_out_dirs: list[str], output_root: str, overwrite: bool) -
     repeated = sorted(str(d) for d, n in Counter(d for _, d in out_dirs).items() if n > 1)
     if repeated:
         raise ValueError(f"more than one input writes to {', '.join(repeated)}")
+    linked = [held_out for held_out, out_dir in out_dirs if out_dir.is_symlink()]
+    if linked:
+        raise FileExistsError(f"the output for {', '.join(linked)} is a symbolic link; "
+                              "remove it or choose another --output-root")
     existing = [held_out for held_out, out_dir in out_dirs if out_dir.exists()]
     if existing and not overwrite:
         raise FileExistsError(f"outputs already exist for {', '.join(existing)}; pass "

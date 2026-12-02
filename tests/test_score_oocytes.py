@@ -404,3 +404,27 @@ def test_a_noise_floor_over_summaries_scored_before_a_metric_existed_is_refused(
 
     with pytest.raises(ValueError, match="rescore it with --overwrite"):
         noise_floor(summaries)
+
+
+@pytest.mark.parametrize("target_exists", [False, True])
+@pytest.mark.parametrize("overwrite", [[], ["--overwrite"]])
+def test_the_command_refuses_a_linked_output_before_scoring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overwrite: list, target_exists: bool
+) -> None:
+    calls = []
+    monkeypatch.setattr(score_oocytes, "score_held_out_predictions",
+                        lambda *args, **kwargs: calls.append(args))
+    a, b = HeldOutRun(tmp_path / "a", cv_run_id="cvA"), HeldOutRun(tmp_path / "b", cv_run_id="cvB")
+    target = tmp_path / "elsewhere"
+    if target_exists:
+        target.mkdir()
+        (target / "summary.json").write_text("keep", encoding="utf-8")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "cvB").symlink_to(target)
+
+    with pytest.raises(FileExistsError, match="is a symbolic link"):
+        score_oocytes.main(["--held-out-predictions", str(a.dir), str(b.dir),
+                            "--output-root", str(tmp_path / "out"), *overwrite])
+    assert calls == []
+    if target_exists:
+        assert (target / "summary.json").read_text(encoding="utf-8") == "keep"
