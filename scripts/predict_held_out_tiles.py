@@ -48,7 +48,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def check_outputs(cv_results: list[str], output_root: str, overwrite: bool) -> None:
-    """Refuse duplicate and, without overwrite, existing outputs before any run starts."""
+    """Refuse duplicate and linked outputs, and without overwrite existing ones, before any run."""
     out_dirs = [(path, output_dir_for_results(path, output_root)) for path in cv_results]
     repeated = sorted(str(d) for d, n in Counter(d for _, d in out_dirs).items() if n > 1)
     if repeated:

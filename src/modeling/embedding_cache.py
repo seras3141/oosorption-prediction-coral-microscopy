@@ -6,7 +6,6 @@ import csv
 import hashlib
 import json
 import logging
-import os
 import shutil
 from dataclasses import dataclass
 from datetime import date
@@ -17,6 +16,7 @@ import numpy as np
 import pandas as pd
 import torch
 
+from src.modeling.output_dirs import path_exists, remove_path, swap_into_place
 from src.modeling.tile_classification_dataset import TileClassificationDataset
 from src.modeling.tile_index import LABEL_RULE_CENTROID, _resolve_repo_path, load_tile_index
 
@@ -86,36 +86,6 @@ def tile_manifest_sha256(relative_paths: list[str]) -> dict[str, str]:
     }
 
 
-def _swap_into_place(staging: Path, out_dir: Path) -> None:
-    """Replace ``out_dir`` with ``staging``, restoring the old cache if the move fails."""
-    if out_dir.is_symlink():
-        raise FileExistsError(f"{out_dir} is a symbolic link; refusing to replace it")
-    previous = out_dir.with_name(out_dir.name + ".previous")
-    moved_aside = out_dir.exists()
-    if moved_aside:
-        _remove(previous)
-        os.replace(out_dir, previous)
-    try:
-        os.replace(staging, out_dir)
-    except OSError:
-        if moved_aside:
-            os.replace(previous, out_dir)
-        raise
-    _remove(previous)
-
-
-def _lexists(path: Path) -> bool:
-    return path.exists() or path.is_symlink()
-
-
-def _remove(path: Path) -> None:
-    """Delete a directory tree, or a file or link, if anything is there."""
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    elif _lexists(path):
-        path.unlink()
-
-
 def local_encoder_revision(encoder_name: str) -> str | None:
     """Return the commit hash of the encoder weights in the local HuggingFace cache."""
     from huggingface_hub import try_to_load_from_cache
@@ -167,7 +137,7 @@ def build_cache(
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
 
     staging = out_dir.with_name(out_dir.name + ".partial")
-    _remove(staging)
+    remove_path(staging)
     staging.mkdir(parents=True)
 
     n_sub = 4 if model.pools_sub_tiles else 1
@@ -219,10 +189,10 @@ def build_cache(
             f"tile manifests changed while the cache was built; {out_dir} was left as it was"
         )
     try:
-        _swap_into_place(staging, out_dir)
+        swap_into_place(staging, out_dir)
     except BaseException:
-        if _lexists(out_dir):
-            _remove(staging)
+        if path_exists(out_dir):
+            remove_path(staging)
         raise
     LOG.info("Wrote %s (%d tiles x %d x %d)", out_dir, len(frame), n_sub, model.embedding_dim)
     return out_dir
