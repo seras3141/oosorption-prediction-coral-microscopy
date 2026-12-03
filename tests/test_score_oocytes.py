@@ -445,7 +445,7 @@ def test_runs_trained_differently_are_not_seed_replicates(tmp_path: Path) -> Non
     b = HeldOutRun(tmp_path / "b", cv_run_id="seed43", seed=43,
                    config={"label_rule": "centre"}).score().summary
 
-    with pytest.raises(ValueError, match="disagree on run_config_sha256"):
+    with pytest.raises(ValueError, match="trained differently: label_rule"):
         noise_floor([a, b])
 
 
@@ -462,7 +462,7 @@ def test_runs_scored_against_different_annotations_are_not_combined(tmp_path: Pa
         noise_floor([a, b])
 
 
-@pytest.mark.parametrize("digest", ["oocytes_sha256", "run_config_sha256"])
+@pytest.mark.parametrize("digest", ["oocytes_sha256", "run_config"])
 def test_a_summary_without_the_new_digests_must_be_rescored(tmp_path: Path, digest: str) -> None:
     summaries = _summaries(tmp_path)
     del summaries[1][digest]
@@ -482,7 +482,7 @@ def test_a_changed_cv_summary_is_refused(tmp_path: Path) -> None:
 def test_the_digests_ignore_the_seed(tmp_path: Path) -> None:
     a, b = _summaries(tmp_path)
 
-    assert a["run_config_sha256"] == b["run_config_sha256"]
+    assert a["run_config"] == b["run_config"]
     assert a["oocytes_sha256"] == b["oocytes_sha256"]
 
 
@@ -499,16 +499,32 @@ def test_the_oocyte_digest_covers_each_field_but_not_float_noise() -> None:
         assert oocytes_sha256(base.assign(**change)) != digest
 
 
-def test_a_config_field_at_its_default_counts_as_absent(tmp_path: Path) -> None:
+def test_a_field_added_later_takes_the_value_older_runs_trained_under(tmp_path: Path) -> None:
     old = HeldOutRun(tmp_path / "a", cv_run_id="seed42").score().summary
     new = HeldOutRun(tmp_path / "b", cv_run_id="seed43", seed=43,
-                     config={"quadrant_pooling": "mean", "excluded_cuts": [],
-                             "head_dropout": 0.25}).score().summary
+                     config={"quadrant_pooling": "mean", "excluded_cuts": []}).score().summary
     changed = HeldOutRun(tmp_path / "c", cv_run_id="seed44", seed=44,
                          config={"quadrant_pooling": "max"}).score().summary
 
-    assert new["run_config_sha256"] == old["run_config_sha256"]
-    assert changed["run_config_sha256"] != old["run_config_sha256"]
+    assert noise_floor([old, new])["run_config"]["quadrant_pooling"] == "mean"
+    with pytest.raises(ValueError, match="trained differently: quadrant_pooling"):
+        noise_floor([old, changed])
+
+
+def test_a_run_missing_any_other_field_cannot_be_compared(tmp_path: Path) -> None:
+    old = HeldOutRun(tmp_path / "a", cv_run_id="seed42").score().summary
+    new = HeldOutRun(tmp_path / "b", cv_run_id="seed43", seed=43,
+                     config={"head_dropout": 0.25}).score().summary
+
+    with pytest.raises(ValueError, match="seed42 record no head_dropout"):
+        noise_floor([old, new])
+
+
+def test_scoring_fills_the_fields_training_fills() -> None:
+    from src.modeling.run_config_defaults import FIELDS_ADDED_LATER
+    from src.modeling.train_tile_classifier import TrainingConfig
+
+    assert TrainingConfig.RUN_ID_OMITTED_AT_DEFAULT is FIELDS_ADDED_LATER
 
 
 def test_a_moved_annotation_of_the_same_area_is_not_pooled(tmp_path: Path) -> None:
@@ -529,7 +545,7 @@ def test_the_noise_floor_records_the_digests_it_checked(tmp_path: Path) -> None:
 
     floor = noise_floor(summaries)
 
-    assert floor["run_config_sha256"] == summaries[0]["run_config_sha256"]
+    assert floor["run_config"] == summaries[0]["run_config"]
     assert floor["oocytes_sha256"] == summaries[0]["oocytes_sha256"]
 
 
@@ -539,7 +555,8 @@ def test_replicates_reading_one_cache_from_two_paths_share_a_config(tmp_path: Pa
     b = HeldOutRun(tmp_path / "b", cv_run_id="seed43", seed=43,
                    config={"embedding_cache_dir": "y/cache", "embedding_cache_sha256": "c"})
 
-    assert a.score().summary["run_config_sha256"] == b.score().summary["run_config_sha256"]
+    assert noise_floor([a.score().summary, b.score().summary])["run_config"][
+        "embedding_cache_sha256"] == "c"
 
 
 def test_runs_with_different_worker_counts_are_not_seed_replicates(tmp_path: Path) -> None:
@@ -547,7 +564,8 @@ def test_runs_with_different_worker_counts_are_not_seed_replicates(tmp_path: Pat
     b = HeldOutRun(tmp_path / "b", cv_run_id="seed43", seed=43,
                    config={"num_workers": 3}).score().summary
 
-    assert a["run_config_sha256"] != b["run_config_sha256"]
+    with pytest.raises(ValueError, match="trained differently: num_workers"):
+        noise_floor([a, b])
 
 
 def test_a_changed_cv_summary_is_refused_before_any_cut_is_scored(
@@ -570,4 +588,48 @@ def test_a_missing_cv_summary_names_the_held_out_run(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="cv_results_path .* no longer exists"):
         run.score()
+
+
+def test_scoring_needs_no_torch(tmp_path: Path) -> None:
+    import subprocess
+
+    run = HeldOutRun(tmp_path / "a")
+    code = (
+        "import sys; sys.modules['torch'] = None\n"
+        f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+        "from src.modeling.cut_exclusions import CutExclusions\n"
+        "from src.modeling.oocyte_scoring import score_held_out_predictions\n"
+        f"score_held_out_predictions({str(run.dir)!r}, "
+        f"CutExclusions(frozenset({{{EXCLUDED!r}}}), applied=True), "
+        f"{str(run.tiles_dir)!r}, {str(run.cuts_dir)!r})\n"
+    )
+
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                            timeout=300)
+
+    assert result.returncode == 0, result.stderr[-2000:]
+
+
+def test_the_refusal_names_the_runs_on_each_side(tmp_path: Path) -> None:
+    a = HeldOutRun(tmp_path / "a", cv_run_id="seed42").score().summary
+    b = HeldOutRun(tmp_path / "b", cv_run_id="seed43", seed=43,
+                   config={"num_workers": 3}).score().summary
+
+    with pytest.raises(ValueError, match=r"num_workers is 3 in seed43; 7 in seed42"):
+        noise_floor([a, b])
+
+
+def test_filled_and_recorded_fields_compare_equal_as_written(tmp_path: Path) -> None:
+    old = HeldOutRun(tmp_path / "a", cv_run_id="seed42").score().summary
+    new = HeldOutRun(tmp_path / "b", cv_run_id="seed43", seed=43,
+                     config={"excluded_cuts": []}).score().summary
+
+    assert old["run_config"] == new["run_config"]
+
+
+def test_the_fields_added_later_cannot_be_changed_in_place() -> None:
+    from src.modeling.run_config_defaults import FIELDS_ADDED_LATER
+
+    with pytest.raises(TypeError):
+        FIELDS_ADDED_LATER["quadrant_pooling"] = "max"
 

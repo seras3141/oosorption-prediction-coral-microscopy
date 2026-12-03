@@ -6,7 +6,7 @@ import hashlib
 import io
 import json
 import math
-from dataclasses import MISSING, dataclass, field, fields
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,7 @@ from src.data_preparation.annotations import extract_stage
 from src.modeling.cross_validation import _path_relative_to_repo
 from src.modeling.cut_exclusions import CutExclusions, cut_exclusion_fields
 from src.modeling.output_dirs import publish_directory
+from src.modeling.run_config_defaults import FIELDS_ADDED_LATER
 from src.modeling.tile_index import DEFAULT_CUTS_DIR, DEFAULT_TILES_DIR, _resolve_repo_path
 from src.modeling.tile_labels import load_annotation_features
 
@@ -425,7 +426,7 @@ def score_held_out_predictions(held_out_dir: str | Path, cut_exclusions: CutExcl
     if predictions.empty:
         raise ValueError(f"{run_dir}: predictions.csv has no rows")
     _check_matches_provenance(run_dir, predictions, provenance)
-    run_config_sha256 = _run_config_sha256(run_dir, provenance)
+    run_config = _run_config(run_dir, provenance)
     tile_size = int(predictions["tile_size"].iloc[0])
 
     cut_folds = predictions.groupby("cut_name")["fold"].nunique()
@@ -475,7 +476,7 @@ def score_held_out_predictions(held_out_dir: str | Path, cut_exclusions: CutExcl
         "predictions_sha256": hashlib.sha256(predictions_bytes).hexdigest(),
         "provenance_sha256": hashlib.sha256(provenance_bytes).hexdigest(),
         "fold_manifest_sha256": provenance["fold_manifest_sha256"],
-        "run_config_sha256": run_config_sha256,
+        "run_config": run_config,
         "oocytes_sha256": oocytes_sha256(per_oocyte),
         "excluded_cuts_in_predictions": excluded,
         "cut_exclusions": {key: list(value) if isinstance(value, tuple) else value
@@ -509,17 +510,18 @@ def noise_floor(summaries: list[dict[str, Any]]) -> dict[str, Any]:
     if len(summaries) < 2:
         raise ValueError("a noise floor needs at least two runs")
     for summary in summaries:
-        missing = sorted({"run_config_sha256", "oocytes_sha256"} - set(summary))
+        missing = sorted({"run_config", "oocytes_sha256"} - set(summary))
         if missing:
             raise ValueError(f"{summary['cv_run_id']} lacks {missing}; it was scored by an older "
                              "version, so rescore it with --overwrite")
-    for key in ("tile_size", "fold_manifest_sha256", "run_config_sha256", "oocytes_sha256",
+    for key in ("tile_size", "fold_manifest_sha256", "oocytes_sha256",
                 "cut_exclusions", "found_coverage", "min_scorable_share", "size_bin_edges_um",
                 "operating_points", "excluded_cuts_in_predictions", "oocytes"):
         values = {json.dumps(sorted(summary[key]) if key == "operating_points" else summary[key])
                   for summary in summaries}
         if len(values) > 1:
             raise ValueError(f"the runs disagree on {key}: {sorted(values)}")
+    run_config = shared_run_config(summaries)
     for summary in summaries:
         for target, point in summary["operating_points"].items():
             for fold, values in point["per_fold"].items():
@@ -536,7 +538,7 @@ def noise_floor(summaries: list[dict[str, Any]]) -> dict[str, Any]:
     floor: dict[str, Any] = {
         "tile_size": summaries[0]["tile_size"], "runs": run_ids,
         "fold_manifest_sha256": summaries[0]["fold_manifest_sha256"],
-        "run_config_sha256": summaries[0]["run_config_sha256"],
+        "run_config": run_config,
         "oocytes_sha256": summaries[0]["oocytes_sha256"],
         "cut_exclusions": summaries[0]["cut_exclusions"],
         "inputs": {summary["cv_run_id"]: {key: summary[key] for key in
@@ -593,8 +595,29 @@ def oocytes_sha256(per_oocyte: pd.DataFrame) -> str:
     return hashlib.sha256(json.dumps(records).encode("utf-8")).hexdigest()
 
 
-def _run_config_sha256(run_dir: Path, provenance: dict[str, Any]) -> str:
-    """Digest of the CV run's training config, without fields replicates may differ in."""
+def shared_run_config(summaries: list[dict[str, Any]]) -> dict[str, Any]:
+    """The training config the runs share; refuse any field the runs record differently."""
+    shared: dict[str, Any] = {}
+    for key in sorted(set().union(*(summary["run_config"] for summary in summaries))):
+        lacking = sorted(summary["cv_run_id"] for summary in summaries
+                         if key not in summary["run_config"])
+        if lacking:
+            raise ValueError(f"{', '.join(lacking)} record no {key}, which other runs do; "
+                             "their configs cannot be compared, and rescoring does not help")
+        runs_by_value: dict[str, list[str]] = {}
+        for summary in summaries:
+            value = json.dumps(summary["run_config"][key], sort_keys=True)
+            runs_by_value.setdefault(value, []).append(summary["cv_run_id"])
+        if len(runs_by_value) > 1:
+            sides = "; ".join(f"{value} in {', '.join(runs)}"
+                              for value, runs in sorted(runs_by_value.items()))
+            raise ValueError(f"the runs were trained differently: {key} is {sides}")
+        shared[key] = summaries[0]["run_config"][key]
+    return shared
+
+
+def _run_config(run_dir: Path, provenance: dict[str, Any]) -> dict[str, Any]:
+    """The CV run's training config, without fields replicates may differ in."""
     path = _resolve_repo_path(provenance["cv_results_path"])
     if not path.exists():
         raise ValueError(f"{run_dir}: its provenance's cv_results_path {path} no longer exists; "
@@ -602,14 +625,9 @@ def _run_config_sha256(run_dir: Path, provenance: dict[str, Any]) -> str:
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != provenance["cv_results_sha256"]:
         raise ValueError(f"{run_dir}: {path} has changed since these predictions were made")
-    from src.modeling.train_tile_classifier import TrainingConfig
-
-    # Older runs predate some fields.
-    defaults = {item.name: item.default for item in fields(TrainingConfig)
-                if item.default is not MISSING}
-    config = {**defaults, **json.loads(data)["config"]}
-    kept = {key: value for key, value in config.items() if key not in REPLICATE_FIELDS}
-    return hashlib.sha256(json.dumps(kept, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    config = {**FIELDS_ADDED_LATER, **json.loads(data)["config"]}
+    return json.loads(json.dumps(
+        {key: value for key, value in config.items() if key not in REPLICATE_FIELDS}))
 
 
 def _check_matches_provenance(run_dir: Path, predictions: pd.DataFrame,

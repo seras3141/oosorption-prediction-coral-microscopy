@@ -26,6 +26,7 @@ import tempfile
 import re
 import time
 import hashlib
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -49,6 +50,7 @@ from src.modeling.encoders import (
     encoder_spec,
     load_encoder,
 )
+from src.modeling.run_config_defaults import FIELDS_ADDED_LATER
 from src.modeling.samplers import ForcedRatioBatchSampler, check_mining_allowed
 from src.modeling.tile_classification_dataset import TileClassificationDataset
 from src.modeling.tile_index import (
@@ -142,16 +144,7 @@ class TrainingConfig:
     RUN_ID_EXCLUDED: ClassVar[tuple[str, ...]] = ("output_dir",)
 
     # Keeps pre-existing M7a run ids unchanged.
-    RUN_ID_OMITTED_AT_DEFAULT: ClassVar[dict[str, Any]] = {
-        "split_manifest_path": DEFAULT_SPLIT_MANIFEST,
-        "split_manifest_sha256": None,
-        "embedding_cache_dir": None,
-        "embedding_cache_sha256": None,
-        "quadrant_pooling": "mean",
-        "excluded_cuts": (),
-        "known_empty_cuts": (),
-        "cut_exclusions_applied": False,
-    }
+    RUN_ID_OMITTED_AT_DEFAULT: ClassVar[Mapping[str, Any]] = FIELDS_ADDED_LATER
 
     def __post_init__(self) -> None:
         """Resolve defaults here so the recorded config describes what actually ran.
