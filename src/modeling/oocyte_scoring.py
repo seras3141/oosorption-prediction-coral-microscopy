@@ -6,7 +6,7 @@ import hashlib
 import io
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +32,11 @@ DEFAULT_OUTPUT_ROOT = "data/tile_classifier_cv/oocyte_scores"
 MULTI_CELL_BLOB = 2
 OPERATING_METRICS = ("false_blobs_per_cm2", "false_blobs_2plus_per_cm2", "spill", "threshold")
 NOISE_FLOOR_METRICS = OPERATING_METRICS
+# Replicates may differ in these.
+REPLICATE_FIELDS = ("seed", "output_dir", "embedding_cache_dir")
+AREA_DIGITS = 6
+BOUNDS_DIGITS = 3
+BOUNDS_COLUMNS = ("min_x", "min_y", "max_x", "max_y")
 # Areas summed in a different order differ by rounding.
 COVERAGE_RTOL = 1e-9
 
@@ -96,7 +101,7 @@ def cell_grid(manifest: dict[str, Any], tile_size: int) -> CellGrid:
                 f"({local['x0']}, {local['y0']}), not at its grid position "
                 f"({tile['col']} × {grid.stride}, {tile['row']} × {grid.stride})"
             )
-        if not (tile["row"] < grid.n_rows and tile["col"] < grid.n_cols):
+        if not (0 <= tile["row"] < grid.n_rows and 0 <= tile["col"] < grid.n_cols):
             raise ValueError(f"{manifest['cut_name']}: tile {tile['tile_id']} is outside the cut")
         for start, end, extent, pad in (("x0", "x1", grid.width, "pad_right"),
                                         ("y0", "y1", grid.height, "pad_bottom")):
@@ -248,7 +253,11 @@ def found_thresholds(geometry: CutGeometry, probabilities: pd.Series) -> pd.Seri
 
 def per_oocyte_table(geometry: CutGeometry, probabilities: pd.Series, fold: int) -> pd.DataFrame:
     """One row per oocyte of a cut: its fold, stage, size, scorable share and found threshold."""
-    oocytes = geometry.oocytes.drop(columns="polygon").assign(fold=fold)
+    bounds = pd.DataFrame(
+        np.array([polygon.bounds for polygon in geometry.oocytes["polygon"]],
+                 dtype="float64").reshape(-1, len(BOUNDS_COLUMNS)),
+        columns=list(BOUNDS_COLUMNS), index=geometry.oocytes.index)
+    oocytes = geometry.oocytes.drop(columns="polygon").join(bounds).assign(fold=fold)
     oocytes = oocytes.assign(scorable_share=oocytes["scorable_area"] / oocytes["area"])
     found = found_thresholds(geometry, probabilities)
     return oocytes.assign(found_threshold=oocytes["oocyte"].map(found).astype("float64"))
@@ -416,6 +425,7 @@ def score_held_out_predictions(held_out_dir: str | Path, cut_exclusions: CutExcl
     if predictions.empty:
         raise ValueError(f"{run_dir}: predictions.csv has no rows")
     _check_matches_provenance(run_dir, predictions, provenance)
+    run_config_sha256 = _run_config_sha256(run_dir, provenance)
     tile_size = int(predictions["tile_size"].iloc[0])
 
     cut_folds = predictions.groupby("cut_name")["fold"].nunique()
@@ -465,6 +475,8 @@ def score_held_out_predictions(held_out_dir: str | Path, cut_exclusions: CutExcl
         "predictions_sha256": hashlib.sha256(predictions_bytes).hexdigest(),
         "provenance_sha256": hashlib.sha256(provenance_bytes).hexdigest(),
         "fold_manifest_sha256": provenance["fold_manifest_sha256"],
+        "run_config_sha256": run_config_sha256,
+        "oocytes_sha256": oocytes_sha256(per_oocyte),
         "excluded_cuts_in_predictions": excluded,
         "cut_exclusions": {key: list(value) if isinstance(value, tuple) else value
                            for key, value in cut_exclusion_fields(cut_exclusions).items()},
@@ -496,9 +508,14 @@ def noise_floor(summaries: list[dict[str, Any]]) -> dict[str, Any]:
     """Across runs of one tile size and fold manifest, the range of each fold-mean metric."""
     if len(summaries) < 2:
         raise ValueError("a noise floor needs at least two runs")
-    for key in ("tile_size", "fold_manifest_sha256", "cut_exclusions", "found_coverage",
-                "min_scorable_share", "size_bin_edges_um", "operating_points",
-                "excluded_cuts_in_predictions", "oocytes"):
+    for summary in summaries:
+        missing = sorted({"run_config_sha256", "oocytes_sha256"} - set(summary))
+        if missing:
+            raise ValueError(f"{summary['cv_run_id']} lacks {missing}; it was scored by an older "
+                             "version, so rescore it with --overwrite")
+    for key in ("tile_size", "fold_manifest_sha256", "run_config_sha256", "oocytes_sha256",
+                "cut_exclusions", "found_coverage", "min_scorable_share", "size_bin_edges_um",
+                "operating_points", "excluded_cuts_in_predictions", "oocytes"):
         values = {json.dumps(sorted(summary[key]) if key == "operating_points" else summary[key])
                   for summary in summaries}
         if len(values) > 1:
@@ -519,6 +536,8 @@ def noise_floor(summaries: list[dict[str, Any]]) -> dict[str, Any]:
     floor: dict[str, Any] = {
         "tile_size": summaries[0]["tile_size"], "runs": run_ids,
         "fold_manifest_sha256": summaries[0]["fold_manifest_sha256"],
+        "run_config_sha256": summaries[0]["run_config_sha256"],
+        "oocytes_sha256": summaries[0]["oocytes_sha256"],
         "cut_exclusions": summaries[0]["cut_exclusions"],
         "inputs": {summary["cv_run_id"]: {key: summary[key] for key in
                                          ("predictions_sha256", "provenance_sha256")}
@@ -560,6 +579,37 @@ def write_noise_floor(floor: dict[str, Any], output_root: str | Path = DEFAULT_O
     return publish_directory(output_dir_for_name(output_root, name),
                              lambda staging: _write_json(staging / "noise_floor.json", floor),
                              overwrite)
+
+
+def oocytes_sha256(per_oocyte: pd.DataFrame) -> str:
+    """Digest of the scored oocytes: cut, id, stage, area, scorable area and bounds."""
+    rows = per_oocyte.sort_values(["cut_name", "oocyte"], kind="stable")
+    records = [[cut_name, int(oocyte), None if pd.isna(stage) else str(stage),
+                round(float(area), AREA_DIGITS), round(float(scorable), AREA_DIGITS),
+                [round(float(value), BOUNDS_DIGITS) for value in bounds]]
+               for cut_name, oocyte, stage, area, scorable, *bounds in rows.loc[
+                   :, ["cut_name", "oocyte", "stage", "area", "scorable_area", *BOUNDS_COLUMNS]
+               ].itertuples(index=False, name=None)]
+    return hashlib.sha256(json.dumps(records).encode("utf-8")).hexdigest()
+
+
+def _run_config_sha256(run_dir: Path, provenance: dict[str, Any]) -> str:
+    """Digest of the CV run's training config, without fields replicates may differ in."""
+    path = _resolve_repo_path(provenance["cv_results_path"])
+    if not path.exists():
+        raise ValueError(f"{run_dir}: its provenance's cv_results_path {path} no longer exists; "
+                         "the CV run's config is needed to compare replicates")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != provenance["cv_results_sha256"]:
+        raise ValueError(f"{run_dir}: {path} has changed since these predictions were made")
+    from src.modeling.train_tile_classifier import TrainingConfig
+
+    # Older runs predate some fields.
+    defaults = {item.name: item.default for item in fields(TrainingConfig)
+                if item.default is not MISSING}
+    config = {**defaults, **json.loads(data)["config"]}
+    kept = {key: value for key, value in config.items() if key not in REPLICATE_FIELDS}
+    return hashlib.sha256(json.dumps(kept, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
 def _check_matches_provenance(run_dir: Path, predictions: pd.DataFrame,

@@ -614,3 +614,28 @@ def test_an_empty_edge_cell_never_forms_or_grows_a_false_blob(tmp_path: Path) ->
     assert geometry.cells.set_index("tile_id").loc["t_r1_c3", "area"] == 0
     assert list(counts) == [1]
     assert list(multi_cell) == [0]
+
+
+@pytest.mark.parametrize("axis", ["row", "col"])
+def test_a_tile_with_a_negative_grid_position_is_refused(axis: str) -> None:
+    manifest = _manifest()
+    tile = next(t for t in manifest["tiles"] if t["tile_id"] == "t_r0_c0")
+    tile[axis] = -1
+    start = "y0" if axis == "row" else "x0"
+    tile["cut_local_bbox"][start] = -8
+    tile["cut_local_bbox"]["y1" if axis == "row" else "x1"] = 2
+    tile["pad_bottom" if axis == "row" else "pad_right"] = 0
+
+    with pytest.raises(ValueError, match="outside the cut"):
+        cell_grid(manifest, TILE)
+
+
+def test_a_cut_without_oocytes_keeps_numeric_bounds(tmp_path: Path) -> None:
+    manifest = _manifest(skip=None)
+    scored = {tile["tile_id"] for tile in manifest["tiles"]}
+    geometry = cut_geometry(manifest, _geojson(tmp_path, {}), TILE, scored)
+
+    table = per_oocyte_table(geometry, pd.Series({tile: 0.1 for tile in scored}), 1)
+
+    assert all(table[column].dtype == "float64" for column in ("min_x", "min_y", "max_x", "max_y"))
+

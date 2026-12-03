@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -19,6 +20,7 @@ from scripts import score_oocytes
 from src.modeling.cut_exclusions import CutExclusions
 from src.modeling.oocyte_scoring import (
     noise_floor,
+    oocytes_sha256,
     score_held_out_predictions,
     write_noise_floor,
     write_oocyte_scores,
@@ -49,7 +51,8 @@ def _tiles(cut_name: str) -> list[dict]:
 class HeldOutRun:
     """Held-out predictions over three cuts in two folds, with manifests and annotations."""
 
-    def __init__(self, root: Path, cv_run_id: str = "cvA", shift: float = 0.0) -> None:
+    def __init__(self, root: Path, cv_run_id: str = "cvA", shift: float = 0.0, seed: int = 42,
+                 config: dict | None = None) -> None:
         self.tiles_dir, self.cuts_dir = root / "tiles", root / "cuts"
         rows = []
         for cut_name, fold in CUTS.items():
@@ -77,8 +80,14 @@ class HeldOutRun:
         self.dir.mkdir(parents=True)
         self.predictions = pd.DataFrame(rows)
         self.predictions.to_csv(self.dir / "predictions.csv", index=False)
+        cv_results = root / "cv" / cv_run_id / "cv_results.json"
+        cv_results.parent.mkdir(parents=True)
+        cv_results.write_text(json.dumps({"cv_run_id": cv_run_id, "config": {
+            "architecture": "resnet18", "label_rule": "area", "seed": seed, "num_workers": 7,
+            **(config or {})}}))
         self.provenance = {"cv_run_id": cv_run_id, "n_tiles": len(rows), "n_ambiguous": 0,
-                           "fold_manifest_sha256": "f" * 64}
+                           "fold_manifest_sha256": "f" * 64, "cv_results_path": str(cv_results),
+                           "cv_results_sha256": hashlib.sha256(cv_results.read_bytes()).hexdigest()}
         self.write_provenance()
 
     def write_provenance(self, **changes) -> None:
@@ -204,8 +213,9 @@ def test_a_cv_run_id_that_is_not_a_plain_name_is_refused(run: HeldOutRun, tmp_pa
 
 
 def _summaries(tmp_path: Path) -> list[dict]:
-    return [HeldOutRun(tmp_path / name, cv_run_id=name, shift=shift).score().summary
-            for name, shift in (("seed42", 0.0), ("seed43", 0.05))]
+    return [HeldOutRun(tmp_path / name, cv_run_id=name, shift=shift, seed=seed,
+                       config={"output_dir": f"runs/{name}"}).score().summary
+            for name, shift, seed in (("seed42", 0.0, 42), ("seed43", 0.05, 43))]
 
 
 def test_the_noise_floor_is_the_range_of_fold_means_across_runs(tmp_path: Path) -> None:
@@ -428,3 +438,136 @@ def test_the_command_refuses_a_linked_output_before_scoring(
     assert calls == []
     if target_exists:
         assert (target / "summary.json").read_text(encoding="utf-8") == "keep"
+
+
+def test_runs_trained_differently_are_not_seed_replicates(tmp_path: Path) -> None:
+    a = HeldOutRun(tmp_path / "a", cv_run_id="seed42").score().summary
+    b = HeldOutRun(tmp_path / "b", cv_run_id="seed43", seed=43,
+                   config={"label_rule": "centre"}).score().summary
+
+    with pytest.raises(ValueError, match="disagree on run_config_sha256"):
+        noise_floor([a, b])
+
+
+def test_runs_scored_against_different_annotations_are_not_combined(tmp_path: Path) -> None:
+    a = HeldOutRun(tmp_path / "a", cv_run_id="seed42").score().summary
+    other = HeldOutRun(tmp_path / "b", cv_run_id="seed43", seed=43)
+    geojson = other.cuts_dir / STEM / f"{next(iter(CUTS))}_annotations.geojson"
+    data = json.loads(geojson.read_text())
+    data["features"][0]["geometry"]["coordinates"] = [_square(10, 10, 15, 14)]
+    geojson.write_text(json.dumps(data))
+    b = other.score().summary
+
+    with pytest.raises(ValueError, match="disagree on oocytes_sha256"):
+        noise_floor([a, b])
+
+
+@pytest.mark.parametrize("digest", ["oocytes_sha256", "run_config_sha256"])
+def test_a_summary_without_the_new_digests_must_be_rescored(tmp_path: Path, digest: str) -> None:
+    summaries = _summaries(tmp_path)
+    del summaries[1][digest]
+
+    with pytest.raises(ValueError, match="rescore it with --overwrite"):
+        noise_floor(summaries)
+
+
+def test_a_changed_cv_summary_is_refused(tmp_path: Path) -> None:
+    run = HeldOutRun(tmp_path / "a")
+    run.write_provenance(cv_results_sha256="0" * 64)
+
+    with pytest.raises(ValueError, match="has changed since these predictions were made"):
+        run.score()
+
+
+def test_the_digests_ignore_the_seed(tmp_path: Path) -> None:
+    a, b = _summaries(tmp_path)
+
+    assert a["run_config_sha256"] == b["run_config_sha256"]
+    assert a["oocytes_sha256"] == b["oocytes_sha256"]
+
+
+def test_the_oocyte_digest_covers_each_field_but_not_float_noise() -> None:
+    base = pd.DataFrame({"cut_name": ["c"], "oocyte": [0], "stage": [0], "area": [10.0],
+                         "scorable_area": [8.0], "min_x": [1.0], "min_y": [1.0], "max_x": [5.0],
+                         "max_y": [3.5], "fold": [1]})
+    digest = oocytes_sha256(base)
+
+    assert oocytes_sha256(base.assign(area=10.0 + 1e-9, min_x=1.0 + 1e-9, fold=2)) == digest
+    for change in ({"area": 11.0}, {"scorable_area": 7.0}, {"stage": 4}, {"oocyte": 1},
+                   {"cut_name": "d"}, {"min_x": 2.0}, {"min_y": 2.0}, {"max_x": 6.0},
+                   {"max_y": 4.5}):
+        assert oocytes_sha256(base.assign(**change)) != digest
+
+
+def test_a_config_field_at_its_default_counts_as_absent(tmp_path: Path) -> None:
+    old = HeldOutRun(tmp_path / "a", cv_run_id="seed42").score().summary
+    new = HeldOutRun(tmp_path / "b", cv_run_id="seed43", seed=43,
+                     config={"quadrant_pooling": "mean", "excluded_cuts": [],
+                             "head_dropout": 0.25}).score().summary
+    changed = HeldOutRun(tmp_path / "c", cv_run_id="seed44", seed=44,
+                         config={"quadrant_pooling": "max"}).score().summary
+
+    assert new["run_config_sha256"] == old["run_config_sha256"]
+    assert changed["run_config_sha256"] != old["run_config_sha256"]
+
+
+def test_a_moved_annotation_of_the_same_area_is_not_pooled(tmp_path: Path) -> None:
+    a = HeldOutRun(tmp_path / "a", cv_run_id="seed42").score().summary
+    other = HeldOutRun(tmp_path / "b", cv_run_id="seed43", seed=43)
+    geojson = other.cuts_dir / STEM / f"{next(iter(CUTS))}_annotations.geojson"
+    data = json.loads(geojson.read_text())
+    data["features"][0]["geometry"]["coordinates"] = [_square(11, 10, 15, 14)]
+    geojson.write_text(json.dumps(data))
+    b = other.score().summary
+
+    with pytest.raises(ValueError, match="disagree on oocytes_sha256"):
+        noise_floor([a, b])
+
+
+def test_the_noise_floor_records_the_digests_it_checked(tmp_path: Path) -> None:
+    summaries = _summaries(tmp_path)
+
+    floor = noise_floor(summaries)
+
+    assert floor["run_config_sha256"] == summaries[0]["run_config_sha256"]
+    assert floor["oocytes_sha256"] == summaries[0]["oocytes_sha256"]
+
+
+def test_replicates_reading_one_cache_from_two_paths_share_a_config(tmp_path: Path) -> None:
+    a = HeldOutRun(tmp_path / "a", cv_run_id="seed42",
+                   config={"embedding_cache_dir": "x/cache", "embedding_cache_sha256": "c"})
+    b = HeldOutRun(tmp_path / "b", cv_run_id="seed43", seed=43,
+                   config={"embedding_cache_dir": "y/cache", "embedding_cache_sha256": "c"})
+
+    assert a.score().summary["run_config_sha256"] == b.score().summary["run_config_sha256"]
+
+
+def test_runs_with_different_worker_counts_are_not_seed_replicates(tmp_path: Path) -> None:
+    a = HeldOutRun(tmp_path / "a", cv_run_id="seed42").score().summary
+    b = HeldOutRun(tmp_path / "b", cv_run_id="seed43", seed=43,
+                   config={"num_workers": 3}).score().summary
+
+    assert a["run_config_sha256"] != b["run_config_sha256"]
+
+
+def test_a_changed_cv_summary_is_refused_before_any_cut_is_scored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.modeling.oocyte_scoring as oocyte_scoring
+
+    run = HeldOutRun(tmp_path / "a")
+    run.write_provenance(cv_results_sha256="0" * 64)
+    monkeypatch.setattr(oocyte_scoring, "cut_geometry",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("scored a cut")))
+
+    with pytest.raises(ValueError, match="has changed since these predictions were made"):
+        run.score()
+
+
+def test_a_missing_cv_summary_names_the_held_out_run(tmp_path: Path) -> None:
+    run = HeldOutRun(tmp_path / "a")
+    run.write_provenance(cv_results_path=str(tmp_path / "gone" / "cv_results.json"))
+
+    with pytest.raises(ValueError, match="cv_results_path .* no longer exists"):
+        run.score()
+
