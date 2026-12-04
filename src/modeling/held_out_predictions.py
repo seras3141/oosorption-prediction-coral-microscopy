@@ -219,11 +219,6 @@ def check_reproduces_saved_predictions(fold_run: FoldRun, held_out: pd.DataFrame
             f"fold {fold_run.fold}: the run scored no held-out tiles, so there is nothing to "
             "check its model against"
         )
-    if saved["prob"].isna().any():
-        raise ValueError(
-            f"fold {fold_run.fold}: {int(saved['prob'].isna().sum())} saved held-out "
-            "probabilities are blank"
-        )
     now = pd.DataFrame({"tile_id": held_out["tile_id"].to_numpy(), "prob_now": probabilities})
     compared = saved.merge(now, on="tile_id", how="left", validate="one_to_one")
     if compared["prob_now"].isna().any():
@@ -251,7 +246,7 @@ def saved_ambiguous_tiles(fold_run: FoldRun) -> bool:
 
 def needs_prediction(fold_run: FoldRun, held_out: pd.DataFrame) -> bool:
     """Whether some held-out tile of the fold has no saved probability."""
-    return not set(held_out["tile_id"]) <= set(saved_held_out_probabilities(fold_run).dropna().index)
+    return not set(held_out["tile_id"]) <= set(saved_held_out_probabilities(fold_run).index)
 
 
 def predict_held_out_tiles(cv_run: CvRun, held_out: dict[int, pd.DataFrame],
@@ -471,7 +466,18 @@ def _load_fold_run(summary: dict[str, Any], fold_manifest: dict[str, Any]) -> Fo
     if len(duplicated):
         raise ValueError(
             f"fold {fold}: {predictions_path} lists {duplicated.nunique()} held-out tile(s) more "
-            f"than once, e.g. {sorted(duplicated)[:3]}"
+            f"than once, e.g. {sorted(map(str, duplicated))[:3]}"
+        )
+    if "prob" not in saved_held_out:
+        raise ValueError(f"fold {fold}: {predictions_path} has no prob column")
+    probabilities = (pd.Series(float("nan"), index=saved_held_out.index)
+                     if pd.api.types.is_bool_dtype(saved_held_out["prob"])
+                     else pd.to_numeric(saved_held_out["prob"], errors="coerce"))
+    invalid = saved_held_out.loc[~probabilities.between(0.0, 1.0), "tile_id"]
+    if len(invalid):
+        raise ValueError(
+            f"fold {fold}: {predictions_path} holds {len(invalid)} held-out probabilit(ies) that "
+            f"are not finite values in [0, 1], e.g. {sorted(map(str, invalid))[:3]}"
         )
     return FoldRun(
         fold=fold,

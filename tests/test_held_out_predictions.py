@@ -708,7 +708,7 @@ def test_a_blank_saved_probability_is_refused(
     saved.loc[saved["tile_id"] == "CHN_A_1_1-2_t0", "prob"] = None
     saved.to_csv(run_files.predictions_paths[1], index=False)
 
-    with pytest.raises(ValueError, match="saved held-out probabilities are blank"):
+    with pytest.raises(ValueError, match="not finite values in \\[0, 1\\]"):
         run_held_out_predictions(run_files.cv_results_path, output_root=run_files.root / "out",
                                  device="cpu")
 
@@ -965,3 +965,62 @@ def test_a_tile_saved_as_ambiguous_that_is_scorable_now_is_reported_as_relabelle
 
     with pytest.raises(ValueError, match="different label or oocyte coverage"):
         collect_held_out_tiles(load_cv_run(run_files.cv_results_path))
+
+
+@pytest.mark.parametrize("bad", ["inf", "-0.1", "1.5", "nan", "high", ""])
+def test_a_saved_probability_that_is_not_one_is_refused_when_the_run_is_loaded(
+    run_files: CvRunFiles, index_calls: list[dict], bad: str
+) -> None:
+    saved = pd.read_csv(run_files.predictions_paths[1], dtype={"prob": object})
+    saved.loc[saved.index[saved["split"] == "test"][0], "prob"] = bad
+    saved.to_csv(run_files.predictions_paths[1], index=False)
+
+    with pytest.raises(ValueError, match="not finite values in \\[0, 1\\]"):
+        load_cv_run(run_files.cv_results_path)
+
+
+def test_a_bad_saved_probability_is_never_published_by_the_shortcut(
+    run_files: CvRunFiles, index_calls: list[dict], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub = StubPrediction(monkeypatch)
+    _save_ambiguous_too(run_files)
+    saved = pd.read_csv(run_files.predictions_paths[1])
+    saved.loc[saved["tile_id"] == "CHN_A_1_1-2_t2", "prob"] = float("inf")
+    saved.to_csv(run_files.predictions_paths[1], index=False)
+    out_root = run_files.root / "out"
+
+    with pytest.raises(ValueError, match="not finite values in \\[0, 1\\]"):
+        run_held_out_predictions(run_files.cv_results_path, output_root=out_root, device="cpu")
+    assert not out_root.exists() or not any(out_root.iterdir())
+    assert stub.predicted == []
+
+
+@pytest.mark.parametrize("change", ["booleans", "no_prob_column"])
+def test_a_saved_prob_column_that_holds_no_probabilities_is_refused(
+    run_files: CvRunFiles, index_calls: list[dict], change: str
+) -> None:
+    saved = pd.read_csv(run_files.predictions_paths[1])
+    if change == "booleans":
+        saved["prob"] = saved["prob"] > 0.5
+        match = "not finite values"
+    else:
+        saved = saved.drop(columns="prob")
+        match = "has no prob column"
+    saved.to_csv(run_files.predictions_paths[1], index=False)
+
+    with pytest.raises(ValueError, match=match):
+        load_cv_run(run_files.cv_results_path)
+
+
+def test_an_invalid_tile_without_an_id_still_gets_the_refusal(
+    run_files: CvRunFiles, index_calls: list[dict]
+) -> None:
+    saved = pd.read_csv(run_files.predictions_paths[1])
+    test_rows = saved.index[saved["split"] == "test"]
+    saved.loc[test_rows[0], ["tile_id", "prob"]] = [None, None]
+    saved.loc[test_rows[1], "prob"] = 2.0
+    saved.to_csv(run_files.predictions_paths[1], index=False)
+
+    with pytest.raises(ValueError, match="not finite values"):
+        load_cv_run(run_files.cv_results_path)
+
