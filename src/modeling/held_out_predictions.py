@@ -1,4 +1,4 @@
-"""Every held-out tile of a CV run; saved predictions omit the ambiguous band."""
+"""Every held-out tile of a CV run, the ambiguous band included."""
 
 from __future__ import annotations
 
@@ -352,7 +352,9 @@ def write_held_out_predictions(cv_run: CvRun, predictions: pd.DataFrame,
             "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "device": device,
             "device_details": _device_details(device),
-            "reproduction_tolerance": REPRODUCTION_TOLERANCE,
+            "reproduction_tolerance": (REPRODUCTION_TOLERANCE
+                                       if any(record["predicted"] for record in fold_records)
+                                       else None),
             "n_tiles": int(len(predictions)),
             "n_ambiguous": int(predictions["is_ambiguous"].sum()),
             "folds": fold_records,

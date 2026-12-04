@@ -32,7 +32,11 @@ from src.modeling.tile_labels import (
     load_annotation_polygons,
     oocyte_area_fractions_for_manifest,
 )
-from src.modeling.cross_validation import DEFAULT_FOLD_MANIFEST, load_fold_manifest
+from src.modeling.cross_validation import (
+    DEFAULT_FOLD_MANIFEST,
+    load_fold_manifest,
+    scored_prediction_rows,
+)
 from src.modeling.cut_exclusions import (
     LEGACY_CORPUS,
     CutExclusions,
@@ -170,7 +174,8 @@ def held_out_predictions(cv_results_path: str | Path) -> pd.DataFrame:
     frames = []
     for fold in cv["per_fold"]:
         predictions = pd.read_csv(REPO_ROOT / fold["predictions_path"])
-        held_out = predictions.loc[predictions["split"] == "test", ["tile_id", "prob"]]
+        held_out = scored_prediction_rows(
+            predictions.loc[predictions["split"] == "test"])[["tile_id", "prob"]]
         frames.append(held_out.assign(fold=fold["fold"],
                                       threshold=_as_float(fold["decision_threshold"]),
                                       fold_auprc=_as_float(fold["auprc"])))

@@ -542,6 +542,7 @@ def test_provenance_records_the_run_its_models_and_the_reproduction_gap(
     folds = {record["fold"]: record for record in provenance["folds"]}
     assert folds[1]["checkpoint_sha256"] == _sha256(run_files.checkpoint_paths[1])
     assert folds[1]["max_reproduction_difference"] == pytest.approx(5e-4)
+    assert provenance["reproduction_tolerance"] == 1e-3
     assert folds[2]["max_reproduction_difference"] == 0.0
     assert (folds[1]["n_tiles"], folds[1]["n_ambiguous"]) == (6, 2)
     held_out = _index(1).loc[lambda frame: frame["split"] == "test"]
@@ -904,6 +905,7 @@ def test_a_run_that_saved_its_ambiguous_tiles_is_written_without_a_model_or_gpu(
     provenance = json.loads((out_dir / "provenance.json").read_text(encoding="utf-8"))
     assert [f["predicted"] for f in provenance["folds"]] == [False, False]
     assert provenance["device"] == "none"
+    assert provenance["reproduction_tolerance"] is None
 
 
 def test_saved_ambiguous_tiles_that_are_scorable_now_are_refused(
