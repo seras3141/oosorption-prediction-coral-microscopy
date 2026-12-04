@@ -542,6 +542,7 @@ def test_provenance_records_the_run_its_models_and_the_reproduction_gap(
     folds = {record["fold"]: record for record in provenance["folds"]}
     assert folds[1]["checkpoint_sha256"] == _sha256(run_files.checkpoint_paths[1])
     assert folds[1]["max_reproduction_difference"] == pytest.approx(5e-4)
+    assert provenance["reproduction_tolerance"] == 1e-3
     assert folds[2]["max_reproduction_difference"] == 0.0
     assert (folds[1]["n_tiles"], folds[1]["n_ambiguous"]) == (6, 2)
     held_out = _index(1).loc[lambda frame: frame["split"] == "test"]
@@ -688,7 +689,7 @@ def test_a_checkpoint_replaced_after_its_run_was_checked_is_refused(
     assert stub.predicted == []
 
 
-def test_a_missing_gpu_is_refused_before_any_work_unless_cpu_is_asked_for(
+def test_a_missing_gpu_is_refused_before_any_prediction_unless_cpu_is_asked_for(
     run_files: CvRunFiles, index_calls: list[dict], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     stub = StubPrediction(monkeypatch)
@@ -707,7 +708,7 @@ def test_a_blank_saved_probability_is_refused(
     saved.loc[saved["tile_id"] == "CHN_A_1_1-2_t0", "prob"] = None
     saved.to_csv(run_files.predictions_paths[1], index=False)
 
-    with pytest.raises(ValueError, match="saved held-out probabilities are blank"):
+    with pytest.raises(ValueError, match="not finite values in \\[0, 1\\]"):
         run_held_out_predictions(run_files.cv_results_path, output_root=run_files.root / "out",
                                  device="cpu")
 
@@ -876,3 +877,150 @@ def test_a_rename_failing_on_a_parent_is_not_reported_as_an_existing_output(
     with pytest.raises(NotADirectoryError, match="parent is not a directory"):
         write_held_out_predictions(cv_run, pd.DataFrame({"is_ambiguous": [False]}), [], "cpu",
                                    output_root=run_files.root / "out")
+
+
+def _save_ambiguous_too(run_files: CvRunFiles) -> None:
+    for fold in FOLDS:
+        held = _index(fold).query("split == 'test'")
+        saved = pd.read_csv(run_files.predictions_paths[fold]).assign(is_ambiguous=False)
+        ambiguous = held.loc[held["is_ambiguous"]].assign(
+            prob=[_probability_of(t) for t in held.loc[held["is_ambiguous"], "tile_id"]])
+        pd.concat([saved, ambiguous]).to_csv(run_files.predictions_paths[fold], index=False)
+
+
+def test_a_run_that_saved_its_ambiguous_tiles_is_written_without_a_model_or_gpu(
+    run_files: CvRunFiles, index_calls: list[dict], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub = StubPrediction(monkeypatch)
+    _save_ambiguous_too(run_files)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    out_dir = run_held_out_predictions(run_files.cv_results_path, output_root=run_files.root / "out")
+
+    predictions = pd.read_csv(out_dir / "predictions.csv")
+    assert stub.restored_with_cache == [] and stub.predicted == []
+    assert set(predictions["prob_source"]) == {"saved"} and len(predictions) == 12
+    assert dict(zip(predictions["tile_id"], predictions["prob"])) == {
+        t: _probability_of(t) for t in predictions["tile_id"]}
+    provenance = json.loads((out_dir / "provenance.json").read_text(encoding="utf-8"))
+    assert [f["predicted"] for f in provenance["folds"]] == [False, False]
+    assert provenance["device"] == "none"
+    assert provenance["reproduction_tolerance"] is None
+
+
+def test_saved_ambiguous_tiles_that_are_scorable_now_are_refused(
+    run_files: CvRunFiles, index_calls: list[dict]
+) -> None:
+    _save_ambiguous_too(run_files)
+    saved = pd.read_csv(run_files.predictions_paths[1])
+    saved.loc[saved["tile_id"] == "CHN_A_1_1-2_t2", "label"] = "negative"
+    saved.to_csv(run_files.predictions_paths[1], index=False)
+
+    with pytest.raises(ValueError, match="different label or oocyte coverage"):
+        collect_held_out_tiles(load_cv_run(run_files.cv_results_path))
+
+
+
+def test_a_saved_ambiguous_tile_no_longer_held_out_is_named_as_ambiguous(
+    run_files: CvRunFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _save_ambiguous_too(run_files)
+
+    def index_without_an_ambiguous_tile(**kwargs) -> pd.DataFrame:
+        frame = _index(_fold_of(str(kwargs["split_manifest_path"])))
+        return frame.loc[frame["tile_id"] != "CHN_A_1_1-2_t2"]
+
+    monkeypatch.setattr(held_out_predictions, "load_tile_index", index_without_an_ambiguous_tile)
+
+    with pytest.raises(ValueError, match="ambiguous tile\\(s\\) the run saved are not held out"):
+        collect_held_out_tiles(load_cv_run(run_files.cv_results_path))
+
+
+
+def test_an_old_run_with_no_ambiguous_held_out_tiles_needs_no_gpu_check(
+    run_files: CvRunFiles, index_calls: list[dict]
+) -> None:
+    from src.modeling.held_out_predictions import saved_ambiguous_tiles
+
+    fold_run = load_cv_run(run_files.cv_results_path).folds[0]
+    old_format = replace(fold_run, saved_held_out=fold_run.saved_held_out.drop(columns="is_ambiguous"))
+
+    assert saved_ambiguous_tiles(old_format) is False
+    assert saved_ambiguous_tiles(replace(old_format, n_ambiguous_held_out=0)) is True
+
+
+
+def test_a_tile_saved_as_ambiguous_that_is_scorable_now_is_reported_as_relabelled(
+    run_files: CvRunFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _save_ambiguous_too(run_files)
+
+    def index_with_a_tile_now_scorable(**kwargs) -> pd.DataFrame:
+        frame = _index(_fold_of(str(kwargs["split_manifest_path"])))
+        now = frame["tile_id"] == "CHN_A_1_1-2_t2"
+        frame.loc[now, ["label", "is_ambiguous", "oocyte_area_fraction"]] = ["positive", False, 0.5]
+        return frame
+
+    monkeypatch.setattr(held_out_predictions, "load_tile_index", index_with_a_tile_now_scorable)
+
+    with pytest.raises(ValueError, match="different label or oocyte coverage"):
+        collect_held_out_tiles(load_cv_run(run_files.cv_results_path))
+
+
+@pytest.mark.parametrize("bad", ["inf", "-0.1", "1.5", "nan", "high", ""])
+def test_a_saved_probability_that_is_not_one_is_refused_when_the_run_is_loaded(
+    run_files: CvRunFiles, index_calls: list[dict], bad: str
+) -> None:
+    saved = pd.read_csv(run_files.predictions_paths[1], dtype={"prob": object})
+    saved.loc[saved.index[saved["split"] == "test"][0], "prob"] = bad
+    saved.to_csv(run_files.predictions_paths[1], index=False)
+
+    with pytest.raises(ValueError, match="not finite values in \\[0, 1\\]"):
+        load_cv_run(run_files.cv_results_path)
+
+
+def test_a_bad_saved_probability_is_never_published_by_the_shortcut(
+    run_files: CvRunFiles, index_calls: list[dict], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub = StubPrediction(monkeypatch)
+    _save_ambiguous_too(run_files)
+    saved = pd.read_csv(run_files.predictions_paths[1])
+    saved.loc[saved["tile_id"] == "CHN_A_1_1-2_t2", "prob"] = float("inf")
+    saved.to_csv(run_files.predictions_paths[1], index=False)
+    out_root = run_files.root / "out"
+
+    with pytest.raises(ValueError, match="not finite values in \\[0, 1\\]"):
+        run_held_out_predictions(run_files.cv_results_path, output_root=out_root, device="cpu")
+    assert not out_root.exists() or not any(out_root.iterdir())
+    assert stub.predicted == []
+
+
+@pytest.mark.parametrize("change", ["booleans", "no_prob_column"])
+def test_a_saved_prob_column_that_holds_no_probabilities_is_refused(
+    run_files: CvRunFiles, index_calls: list[dict], change: str
+) -> None:
+    saved = pd.read_csv(run_files.predictions_paths[1])
+    if change == "booleans":
+        saved["prob"] = saved["prob"] > 0.5
+        match = "not finite values"
+    else:
+        saved = saved.drop(columns="prob")
+        match = "has no prob column"
+    saved.to_csv(run_files.predictions_paths[1], index=False)
+
+    with pytest.raises(ValueError, match=match):
+        load_cv_run(run_files.cv_results_path)
+
+
+def test_an_invalid_tile_without_an_id_still_gets_the_refusal(
+    run_files: CvRunFiles, index_calls: list[dict]
+) -> None:
+    saved = pd.read_csv(run_files.predictions_paths[1])
+    test_rows = saved.index[saved["split"] == "test"]
+    saved.loc[test_rows[0], ["tile_id", "prob"]] = [None, None]
+    saved.loc[test_rows[1], "prob"] = 2.0
+    saved.to_csv(run_files.predictions_paths[1], index=False)
+
+    with pytest.raises(ValueError, match="not finite values"):
+        load_cv_run(run_files.cv_results_path)
+

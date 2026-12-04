@@ -446,3 +446,17 @@ def test_runs_made_with_another_cut_exclusion_list_are_named_not_reported_missin
                                          r"excluding \['S_cut000'\]") as raised:
         find_default_cv_results("phikon", 512, cv_dir=tmp_path, fold_manifest=listed_folds)
     assert not isinstance(raised.value, NoDefaultRunError)
+
+
+def test_tiles_the_run_left_out_get_no_held_out_probability(tmp_path: Path) -> None:
+    from src.visualization.cut_maps import held_out_predictions
+
+    predictions = tmp_path / "predictions.csv"
+    pd.DataFrame({"tile_id": ["t_in", "t_out"], "prob": [0.9, 0.1], "split": ["test", "test"],
+                  "is_ambiguous": [False, True]}).to_csv(predictions, index=False)
+    cv = tmp_path / "cv_results.json"
+    cv.write_text(json.dumps({"per_fold": [{"fold": 1, "predictions_path": str(predictions),
+                                            "decision_threshold": 0.5, "auprc": None}]}))
+
+    assert list(held_out_predictions(cv).index) == ["t_in"]
+

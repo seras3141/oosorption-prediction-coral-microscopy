@@ -51,6 +51,7 @@ from src.modeling.specimen_groups import specimen_of
 from src.modeling.tile_classification_dataset import TileClassificationDataset
 from src.modeling.tile_index import (
     LABEL_AMBIGUOUS,
+    LABEL_NEGATIVE,
     LABEL_RULE_AREA,
     binary_targets,
     load_tile_index,
@@ -92,6 +93,7 @@ PREDICTION_COLUMNS = (
     "label",
     "oocyte_area_fraction",
     "prob",
+    "is_ambiguous",
 )
 
 
@@ -261,6 +263,7 @@ def evaluate(
     )
     ambiguous = _ambiguous_counts(index)
     scored = training_rows(index)
+    ambiguous_rows = index.loc[index["is_ambiguous"]]
 
     # Score every split first, then fix the operating point, then measure. The order
     # matters: the threshold has to come from validation alone, and both splits have to
@@ -303,6 +306,14 @@ def evaluate(
             frame, threshold, bootstrap_samples, config.seed
         )
     predictions = list(scored_splits.values())
+    for split in EVALUATION_SPLITS:
+        frame = ambiguous_rows.loc[ambiguous_rows["split"] == split].reset_index(drop=True)
+        if not frame.empty:
+            # Separate batches keep scored probabilities exact.
+            servable = frame.assign(label=LABEL_NEGATIVE, is_ambiguous=False)
+            predictions.append(frame.assign(
+                prob=_predict(model, servable, config, device, num_workers, cache)
+            ))
 
     # A rescoring writes beside the run's own evaluation rather than over it: both are
     # legitimate results for the same checkpoint and answer different questions.
@@ -785,7 +796,7 @@ def _tiling_provenance() -> dict[str, float | None]:
 
 
 def _write_predictions(path: Path, frame: pd.DataFrame) -> None:
-    """Write the per-tile prediction log the verification pass re-derives metrics from.
+    """Write the per-tile prediction log; metrics re-derive from its unambiguous rows.
 
     CSV rather than parquet: the log is a few thousand rows per run, so the size saving
     would be irrelevant, and being readable without a library matters more for an

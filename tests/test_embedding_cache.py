@@ -245,6 +245,49 @@ def test_a_head_trains_and_evaluates_from_the_cache(
     assert results["metrics"]["test"]["n_tiles"] == 3
 
 
+def test_evaluation_saves_ambiguous_tiles_without_changing_any_metric(
+    tmp_path: Path, stub_encoder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.modeling.evaluate_tile_classifier as evaluate_module
+    import src.modeling.train_tile_classifier as train_module
+    from src.modeling.evaluate_tile_classifier import evaluate
+    from src.modeling.train_tile_classifier import TrainingConfig, train
+
+    tiles = _tiles(tmp_path, 512, n=16)
+    path = build_cache(ENCODER, 512, tmp_path / "cache", batch_size=4, num_workers=0,
+                       tiles=tiles, device="cpu")
+    labels = ["positive" if i % 2 else "negative" for i in range(12)] + ["ambiguous"] * 4
+    splits = ["train"] * 6 + ["val"] * 3 + ["test"] * 3 + ["val", "val", "test", "test"]
+    index = tiles.assign(label=labels, split=splits, cut_name="S_A_1_1-2_cut000",
+                         is_ambiguous=[label == "ambiguous" for label in labels],
+                         oocyte_area_fraction=[0.5 if lab == "positive" else
+                                               0.01 if lab == "ambiguous" else 0.0 for lab in labels])
+    manifest = tmp_path / "split.json"
+    manifest.write_text(json.dumps({"manifest_version": "test", "slides": {}}))
+    served = {"index": index}
+    monkeypatch.setattr(train_module, "load_tile_index", lambda **kw: served["index"])
+    monkeypatch.setattr(evaluate_module, "load_tile_index", lambda **kw: served["index"])
+    config = TrainingConfig(
+        architecture="frozen_encoder", tile_size=512, embedding_cache_dir=str(path),
+        epochs=2, patience=5, batch_size=4, num_workers=0, split_manifest_path=str(manifest),
+        output_dir=str(tmp_path / "runs"),
+    )
+    run_dir = tmp_path / "runs" / train(config).run_id
+
+    with_ambiguous = evaluate(run_dir, bootstrap_samples=5, num_workers=0)
+    predictions = pd.read_csv(run_dir / "predictions.csv")
+    served["index"] = index.loc[~index["is_ambiguous"]].reset_index(drop=True)
+    without_ambiguous = evaluate(run_dir, bootstrap_samples=5, num_workers=0)
+
+    assert predictions["is_ambiguous"].sum() == 4
+    assert predictions.loc[predictions["is_ambiguous"], "prob"].notna().all()
+    assert set(predictions.loc[predictions["is_ambiguous"], "split"]) == {"val", "test"}
+    assert with_ambiguous["metrics"]["val"] == without_ambiguous["metrics"]["val"]
+    assert with_ambiguous["metrics"]["test"] == without_ambiguous["metrics"]["test"]
+    assert with_ambiguous["decision_threshold"] == without_ambiguous["decision_threshold"]
+    assert with_ambiguous["metrics"]["test"]["n_tiles"] == 3
+
+
 @pytest.fixture
 def manifest_backed(tmp_path: Path, stub_encoder, monkeypatch: pytest.MonkeyPatch):
     manifest = tmp_path / "data/tiles/S_A_1_1-2/S_A_1_1-2_cut000/S_A_1_1-2_cut000_tile_manifest.json"

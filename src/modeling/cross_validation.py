@@ -77,6 +77,18 @@ def fold_config(
                    split_manifest_sha256=None)
 
 
+def scored_prediction_rows(predictions: pd.DataFrame) -> pd.DataFrame:
+    """The rows a run scored; files written before ``is_ambiguous`` existed hold only those."""
+    if "is_ambiguous" not in predictions:
+        return predictions
+    flags = predictions["is_ambiguous"].map(
+        {True: True, False: False, "True": True, "False": False})
+    if flags.isna().any():
+        bad = sorted(map(str, predictions.loc[flags.isna(), "is_ambiguous"].unique()))
+        raise ValueError(f"is_ambiguous holds values other than True and False: {bad}")
+    return predictions.loc[~flags.astype(bool)]
+
+
 def check_fold_isolation(
     index: pd.DataFrame,
     fold_manifest: dict[str, Any],
@@ -261,6 +273,7 @@ def aggregate(
         raise ValueError(f"results missing for fold(s) {missing}")
 
     held_out: dict[int, pd.DataFrame] = {}
+    held_out_all: dict[int, pd.DataFrame] = {}
     per_fold = []
     for fold in sorted(fold_results):
         results = fold_results[fold]
@@ -280,7 +293,8 @@ def aggregate(
         check_fold_isolation(
             predictions, fold_manifest, fold, required_splits=("val", "test")
         )
-        held_out[fold] = predictions.loc[predictions["split"] == "test"]
+        held_out_all[fold] = predictions.loc[predictions["split"] == "test"]
+        held_out[fold] = scored_prediction_rows(held_out_all[fold])
         per_fold.append(fold_summary(results, fold))
 
     label_rule, area_fraction = scoring_labelling(base, fold_results)
@@ -292,6 +306,7 @@ def aggregate(
         specimens=held_out_specimens if missing else None,
         cut_exclusions=base.cut_exclusions(),
     )
+    check_coverage(held_out_all)
     n_held_out = check_coverage(held_out, expected)
 
     return {
