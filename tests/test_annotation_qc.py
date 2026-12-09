@@ -6,7 +6,9 @@ import math
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
+from shapely.geometry import MultiPolygon, Polygon, box
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -20,9 +22,14 @@ from src.qc.annotation_qc import (
     REPAIR_DROPPED,
     REPAIR_KEPT,
     REPAIR_SKIPPED,
+    OverlapPair,
     StageCheck,
     check_stage,
+    largest_overlaps,
+    measure_annotation,
     measure_geometry,
+    overlap_pairs,
+    tissue_share,
 )
 
 MPP = 0.5
@@ -244,6 +251,15 @@ def test_rings_canonical_geometry_ignores_are_not_measured(geometry) -> None:
     assert not measures.self_intersecting
 
 
+@pytest.mark.parametrize("geometry", [
+    {"type": "MultiPolygon", "coordinates": [[_square(0, 0, 0.1 + 0.2, 1)],
+                                             [_square(0.3, 0, 1, 1)]]},
+    {"type": "Polygon", "coordinates": [_square(0, 0, 0.1 + 0.2, 1), _square(0.3, 0, 1, 1)]},
+])
+def test_rounding_noise_between_touching_rings_is_not_self_intersection(geometry) -> None:
+    assert measure_geometry(geometry, MPP, MPP).self_intersecting is False
+
+
 def test_a_hole_without_area_is_ignored_as_canonical_geometry_ignores_it() -> None:
     shell = [[0, 0], [10, 0], [10, 10], [0, 10]]
     flat_hole = [[2, 2], [3, 3], [4, 4]]
@@ -276,8 +292,11 @@ def test_a_shapely_error_while_measuring_gives_nan_measures(monkeypatch) -> None
     _line([[0, 0], [1, 1], [2, 2]]),
     _line([[0, 0], ["a", 1], [2, 0]]),
 ])
-def test_unreadable_or_arealess_geometry_is_skipped_and_measured_as_nan(geometry) -> None:
+def test_unreadable_or_arealess_geometry_is_skipped_and_measured_as_nan(geometry,
+                                                                        caplog) -> None:
     measures = measure_geometry(geometry, MPP, MPP)
+
+    assert not caplog.records
 
     assert measures.repair == REPAIR_SKIPPED
     assert measures.repair_reason
@@ -306,3 +325,171 @@ def test_unreadable_or_arealess_geometry_is_skipped_and_measured_as_nan(geometry
 ])
 def test_stage_check(properties, expected: StageCheck) -> None:
     assert check_stage(properties) == expected
+
+
+def test_the_measured_shape_is_the_area_measure_geometry_reports() -> None:
+    for geometry in (_line(_scribble()), _line(SQUARE_WITH_SLIVER_LOOP), _line(BOWTIE)):
+        measures, shape = measure_annotation(geometry, MPP, MPP)
+        assert shape.area == pytest.approx(measures.area_px)
+        assert measures == measure_geometry(geometry, MPP, MPP)
+    assert measure_annotation(None, MPP, MPP)[1] is None
+    assert measure_annotation(_line([[0, 0], [1, 1], [2, 2]]), MPP, MPP)[1] is None
+
+
+def test_an_annotation_that_fails_to_measure_has_no_shape(monkeypatch, caplog) -> None:
+    def fail(*args, **kwargs):
+        raise GEOSException("TopologyException")
+
+    monkeypatch.setattr(annotation_qc, "_crosses", fail)
+
+    measures, shape = measure_annotation(_line(BOWTIE[:3]), MPP, MPP)
+
+    assert math.isnan(measures.area_px)
+    assert shape is None
+    assert "could not be measured: TopologyException" in caplog.text
+
+
+def test_overlap_is_the_share_of_the_smaller_annotation() -> None:
+    pairs = overlap_pairs({3: box(0, 0, 10, 10), 7: box(8, 0, 13, 10)})
+
+    assert pairs == [OverlapPair(3, 7, pytest.approx(20 / 50))]
+
+
+def test_touching_unmeasured_and_empty_annotations_do_not_overlap() -> None:
+    shapes = {0: box(0, 0, 10, 10), 1: box(10, 0, 20, 10), 2: None, 3: Polygon()}
+
+    assert overlap_pairs(shapes) == []
+
+
+def test_rounding_noise_between_touching_annotations_is_not_overlap() -> None:
+    assert overlap_pairs({0: box(0, 0, 0.1 + 0.2, 1), 1: box(0.3, 0, 1, 1)}) == []
+
+
+def test_an_annotation_inside_another_shares_at_most_all_of_itself() -> None:
+    triangle = Polygon([(0.47700977655271704, 0.8653099277716401),
+                        (0.2604923103919594, 0.8050278270130223),
+                        (0.5486993038355893, 0.014041700164018955)])
+
+    pairs = overlap_pairs({0: box(-0.1, -0.1, 1.1, 1.1), 1: triangle})
+
+    assert pairs == [OverlapPair(0, 1, 1.0)]
+
+
+def test_each_annotation_keeps_its_largest_overlap() -> None:
+    pairs = overlap_pairs({0: box(0, 0, 10, 10), 1: box(9, 0, 19, 10), 2: box(14, 0, 24, 10)})
+
+    largest = largest_overlaps(pairs)
+
+    assert largest[0] == OverlapPair(0, 1, pytest.approx(0.1))
+    assert largest[1] == OverlapPair(1, 2, pytest.approx(0.5))
+    assert largest[2] == OverlapPair(1, 2, pytest.approx(0.5))
+
+
+LEFT_HALF_TISSUE = np.zeros((10, 10), dtype=bool)
+LEFT_HALF_TISSUE[:, :5] = True
+
+
+@pytest.mark.parametrize("shape, share", [
+    (box(0, 0, 5, 10), 1.0),
+    (box(5, 0, 10, 10), 0.0),
+    (box(0, 0, 10, 10), 0.5),
+    (box(3, 0, 7, 10), 0.5),
+    (box(-20, 0, 5, 10), 1.0),
+    (box(0, 0, 5.5, 10), 1.0),
+])
+def test_tissue_share_counts_mask_pixels_whose_centre_is_inside(shape, share: float) -> None:
+    assert tissue_share(shape, LEFT_HALF_TISSUE, 1.0, 1.0) == pytest.approx(share)
+
+
+def test_tissue_share_scales_cut_pixels_to_the_mask() -> None:
+    assert tissue_share(box(0, 0, 40, 80), LEFT_HALF_TISSUE, 1 / 8, 1 / 8) == 1.0
+    assert tissue_share(box(40, 0, 80, 80), LEFT_HALF_TISSUE, 1 / 8, 1 / 8) == 0.0
+
+
+def test_tissue_share_leaves_out_holes_but_keeps_islands_inside_them() -> None:
+    ring = Polygon([(0, 0), (10, 0), (10, 10), (0, 10)], [[(2, 2), (8, 2), (8, 8), (2, 8)]])
+    island = box(4, 4, 6, 6)
+    tissue = np.zeros((10, 10), dtype=bool)
+    tissue[2:8, 2:8] = True
+
+    assert tissue_share(ring, tissue, 1.0, 1.0) == 0.0
+    assert tissue_share(MultiPolygon([island, ring]), tissue, 1.0, 1.0) == pytest.approx(4 / 68)
+
+
+def test_pixel_centres_on_a_hole_edge_are_left_out_like_those_on_the_outer_edge() -> None:
+    ring = Polygon([(0, 0), (10, 0), (10, 10), (0, 10)], [[(2.5, 2.5), (6.5, 2.5), (6.5, 6.5),
+                                                           (2.5, 6.5)]])
+    hole_edge = np.zeros((10, 10), dtype=bool)
+    hole_edge[2:7, 2:7] = True
+    hole_edge[3:6, 3:6] = False
+
+    assert tissue_share(ring, hole_edge, 1.0, 1.0) == 0.0
+    assert tissue_share(ring, ~hole_edge, 1.0, 1.0) == 1.0
+
+
+def test_tissue_share_counts_positive_mask_values_as_tissue() -> None:
+    assert tissue_share(box(0, 0, 5, 5), np.full((10, 10), 255, np.uint8), 1.0, 1.0) == 1.0
+    assert tissue_share(box(0, 0, 5, 5), np.full((10, 10), np.nan), 1.0, 1.0) == 0.0
+
+
+@pytest.mark.parametrize("scale_x, scale_y", [(-1.0, 1.0), (1.0, 0.0), (math.nan, 1.0),
+                                              (1.0, math.inf)])
+def test_tissue_share_refuses_a_scale_that_is_not_finite_and_positive(scale_x, scale_y) -> None:
+    with pytest.raises(ValueError, match="scale"):
+        tissue_share(box(0, 0, 5, 5), LEFT_HALF_TISSUE, scale_x, scale_y)
+
+
+def test_tissue_share_refuses_a_mask_with_colour_channels() -> None:
+    with pytest.raises(ValueError, match="2-D"):
+        tissue_share(box(0, 0, 5, 5), np.zeros((10, 10, 3), np.uint8), 1.0, 1.0)
+
+
+def test_an_overlap_shapely_fails_on_is_retried_on_a_coarser_grid(monkeypatch, caplog) -> None:
+    exact = annotation_qc.intersection
+
+    grids = []
+
+    def fail_without_grid(first, second, grid_size=None):
+        grids.append(grid_size)
+        if grid_size is None:
+            raise GEOSException("TopologyException")
+        return exact(first, second, grid_size=grid_size)
+
+    monkeypatch.setattr(annotation_qc, "intersection", fail_without_grid)
+
+    assert overlap_pairs({1: box(0, 0, 10, 10), 2: box(5, 0, 15, 10)}) == [
+        OverlapPair(1, 2, pytest.approx(0.5))]
+    assert grids == [None, 0.01]
+    assert "annotations 1 and 2: overlap computed on a 0.01 px grid" in caplog.text
+
+
+def test_only_pairs_whose_bounding_boxes_meet_are_intersected(monkeypatch) -> None:
+    exact = annotation_qc.intersection
+    calls = []
+
+    def counted(first, second, grid_size=None):
+        calls.append((first.bounds, second.bounds))
+        return exact(first, second, grid_size=grid_size)
+
+    monkeypatch.setattr(annotation_qc, "intersection", counted)
+
+    overlap_pairs({0: box(0, 0, 10, 10), 1: box(10, 0, 20, 10), 2: box(50, 50, 60, 60)})
+
+    assert calls == [((0, 0, 10, 10), (10, 0, 20, 10))]
+
+
+def test_an_overlap_shapely_cannot_compute_is_logged_and_skipped(monkeypatch, caplog) -> None:
+    def fail(*args, **kwargs):
+        raise GEOSException("TopologyException")
+
+    monkeypatch.setattr(annotation_qc, "intersection", fail)
+
+    assert overlap_pairs({1: box(0, 0, 10, 10), 2: box(5, 0, 15, 10)}) == []
+    assert "annotations 1 and 2: overlap could not be computed" in caplog.text
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("shape", [None, Polygon(), box(0.6, 0.6, 1.4, 1.4),
+                                   box(0.5, 0.5, 1.5, 0.8), box(20, 20, 30, 30)])
+def test_tissue_share_is_nan_without_a_pixel_centre_inside(shape) -> None:
+    assert math.isnan(tissue_share(shape, LEFT_HALF_TISSUE, 1.0, 1.0))
