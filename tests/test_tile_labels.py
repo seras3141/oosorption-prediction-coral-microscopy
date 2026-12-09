@@ -190,19 +190,14 @@ def test_not_a_feature_collection_raises(tmp_path: Path) -> None:
         load_annotation_polygons(path)
 
 
-def test_self_intersecting_ring_keeps_its_whole_area(tmp_path: Path) -> None:
-    """57% of the corpus's rings self-intersect, so the repair must not lose area.
-
-    buffer(0) keeps only the correctly-oriented lobe of this bowtie and returns 25 of
-    its 50 px. Asserting merely area > 0 would pass while half the oocyte vanished,
-    understating coverage and flipping tiles to negative.
-    """
+def test_broken_outline_is_dropped_and_the_rest_of_the_cut_is_kept(tmp_path: Path) -> None:
+    """A bowtie is two large lobes, not an outline. buffer(0) would keep one 25 px lobe."""
     bowtie = [[0, 0], [10, 10], [10, 0], [0, 10], [0, 0]]
-    polygons = load_annotation_polygons(_fixture(tmp_path, [], [_feature(bowtie)])[1])
+    features = [_feature(bowtie), _feature(_square(100, 100, 150, 150))]
+    polygons = load_annotation_polygons(_fixture(tmp_path, [], features)[1])
 
     assert len(polygons) == 1
-    assert polygons[0].is_valid
-    assert polygons[0].area == pytest.approx(50.0)
+    assert polygons[0].area == pytest.approx(2_500.0)
 
 
 def test_unclosed_three_vertex_ring_is_accepted(tmp_path: Path) -> None:
@@ -345,6 +340,60 @@ def test_multipolygon_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="MultiPolygon"):
         load_annotation_polygons(path)
+
+
+def test_cut_whose_annotations_are_all_broken_outlines_raises_with_the_cause(
+    tmp_path: Path,
+) -> None:
+    """An empty result would read as an unlabelled or known-empty cut in the tile index."""
+    bowtie = [[0, 0], [10, 10], [10, 0], [0, 10], [0, 0]]
+    _, geojson_path = _fixture(tmp_path, [], [_feature(bowtie)])
+
+    with pytest.raises(ValueError, match="1 dropped as broken outlines, 0 unusable"):
+        load_annotation_polygons(geojson_path)
+
+
+def test_mixed_broken_and_unusable_cut_names_the_broken_outlines(tmp_path: Path) -> None:
+    bowtie = [[0, 0], [10, 10], [10, 0], [0, 10], [0, 0]]
+    _, geojson_path = _fixture(tmp_path, [], [_feature(bowtie), _feature([[0, 0], [1, 1]])])
+
+    with pytest.raises(ValueError, match="1 dropped as broken outlines, 1 unusable"):
+        load_annotation_polygons(geojson_path)
+
+
+def test_polygon_with_non_list_coordinates_is_skipped(tmp_path: Path) -> None:
+    features = [
+        {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": 5}},
+        _feature(_square(0, 0, 10, 10)),
+    ]
+
+    polygons = load_annotation_polygons(_fixture(tmp_path, [], features)[1])
+
+    assert [polygon.area for polygon in polygons] == [pytest.approx(100.0)]
+
+
+def test_feature_whose_geometry_is_not_an_object_is_skipped(tmp_path: Path) -> None:
+    features = [
+        {"type": "Feature", "properties": {}, "geometry": [1]},
+        _feature(_square(0, 0, 10, 10)),
+    ]
+
+    polygons = load_annotation_polygons(_fixture(tmp_path, [], features)[1])
+
+    assert [polygon.area for polygon in polygons] == [pytest.approx(100.0)]
+
+
+def test_piece_under_one_percent_does_not_count_toward_coverage(tmp_path: Path) -> None:
+    """A self-touching trace leaves a 1 px² loop outside the square; it is deleted."""
+    square_with_sliver_loop = [
+        [10, 0], [110, 0], [110, 100], [10, 100], [10, 50], [9, 49], [9, 51], [10, 50],
+    ]
+    tiles = [_tile("sliver", 9, 49, 2, x1=10, y1=51)]
+    manifest_path, geojson_path = _fixture(tmp_path, tiles, [_feature(square_with_sliver_loop)])
+
+    fractions = compute_oocyte_area_fractions(manifest_path, geojson_path)
+
+    assert fractions["sliver"] == 0.0
 
 
 def test_parsed_manifest_entry_point_matches_the_path_one(tmp_path: Path) -> None:

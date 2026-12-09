@@ -281,7 +281,7 @@ def test_real_corpus_fold_table(real_counts: pd.DataFrame) -> None:
 
     expected = {
         1: (["CHN_AU_10", "LHP_SP_3", "LHP_SU_3", "LHP_W_10"], 6, 9999, 1326, 2416, 441, "LHP_SP_3"),
-        2: (["CHN_AU_8", "LHP_AU_5", "LHP_SP_6", "LHP_SU_9"], 7, 13561, 2658, 3385, 832, "LHP_SP_6"),
+        2: (["CHN_AU_8", "LHP_AU_5", "LHP_SP_6", "LHP_SU_9"], 7, 13561, 2656, 3385, 831, "LHP_SP_6"),
         3: (["CHN_SP_5", "LHP_SU_10", "LHP_W_17"], 7, 9835, 1290, 2443, 427, "LHP_W_17"),
         4: (["CHN_SU_9", "LHP_AU_9", "LHP_SP_2"], 6, 10798, 1491, 2633, 496, "LHP_AU_9"),
     }

@@ -188,6 +188,20 @@ def test_annotation_features_match_the_polygons_tile_labels_measure(tmp_path: Pa
     assert [feature.position for feature in features] == [0, 1, 2]
 
 
+def test_a_broken_outline_is_not_scored_and_the_others_keep_their_positions(
+    tmp_path: Path,
+) -> None:
+    bowtie = [[0, 0], [10, 10], [10, 0], [0, 10], [0, 0]]
+    path = _geojson(tmp_path, {"Oosorption Stage 0": _square(10, 10, 14, 14),
+                               "Oosorption Stage 4": bowtie,
+                               "Oosorption Stage 2": _square(26, 17, 30, 20)})
+
+    oocytes = load_oocytes(path, 0.5, 0.5)
+
+    assert oocytes["oocyte"].tolist() == [0, 2]
+    assert oocytes["stage"].tolist() == [0, 2]
+
+
 def test_an_annotation_without_a_name_has_an_unknown_stage(tmp_path: Path) -> None:
     path = tmp_path / "S_A_1_1-2_cut000_annotations.geojson"
     path.write_text(json.dumps({"type": "FeatureCollection", "features": [

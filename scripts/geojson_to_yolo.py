@@ -78,18 +78,13 @@ from pathlib import Path
 from typing import Iterable
 
 import numpy as np
-from shapely.geometry import (
-    LineString,
-    MultiPolygon,
-    Polygon,
-    box as shapely_box,
-    shape as shapely_shape,
-)
+from shapely.geometry import MultiPolygon, Polygon, box as shapely_box
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.data_preparation.annotation_geometry import canonical_geometry
 from src.data_preparation.annotations import extract_stage
 
 try:
@@ -120,7 +115,7 @@ class Instance:
 
     feature_id: str
     stage: int
-    polygon: Polygon
+    polygon: Polygon | MultiPolygon
     geom_type: str  # original GeoJSON geometry type
 
     @property
@@ -128,57 +123,40 @@ class Instance:
         return self.polygon.bounds  # (minx, miny, maxx, maxy)
 
 
-def feature_to_polygon(feat: dict) -> Polygon | MultiPolygon | None:
-    """Convert a GeoJSON feature into a shapely polygon (closed)."""
-    geom = feat.get("geometry") or {}
-    gtype = geom.get("type")
-    if gtype in ("Polygon", "MultiPolygon"):
-        try:
-            poly = shapely_shape(geom)
-        except Exception:
-            return None
-    elif gtype == "LineString":
-        coords = geom.get("coordinates") or []
-        if len(coords) < 3:
-            return None
-        if coords[0] != coords[-1]:
-            coords = list(coords) + [coords[0]]
-        try:
-            poly = Polygon(coords)
-        except Exception:
-            return None
-    else:
-        return None
-
-    if not poly.is_valid:
-        poly = poly.buffer(0)  # repair self-intersections
-    if poly.is_empty or poly.area <= 0:
-        return None
-    return poly
-
-
 def load_geojson(path: Path) -> list[Instance]:
     with path.open("r", encoding="utf-8") as fp:
         gj = json.load(fp)
     out: list[Instance] = []
+    unlabelled = 0
     for idx, feat in enumerate(gj.get("features", [])):
+        feature_id = str(feat.get("id") or f"{path.stem}-{idx}")
         props = feat.get("properties") or {}
         stage = extract_stage(props)
         if stage is None:
-            LOG.debug("Skipping unlabelled feature %s in %s", feat.get("id"), path.name)
+            unlabelled += 1
             continue
-        poly = feature_to_polygon(feat)
-        if poly is None:
-            LOG.debug("Skipping invalid geometry %s in %s", feat.get("id"), path.name)
+        try:
+            poly = canonical_geometry(feat.get("geometry") or {})
+        except ValueError as exc:
+            LOG.warning("Skipping feature %s in %s: %s", feature_id, path.name, exc)
             continue
+        if isinstance(poly, MultiPolygon):
+            LOG.warning(
+                "Feature %s in %s has %d separate parts",
+                feature_id,
+                path.name,
+                len(poly.geoms),
+            )
         out.append(
             Instance(
-                feature_id=str(feat.get("id") or f"{path.stem}-{idx}"),
+                feature_id=feature_id,
                 stage=stage,
                 polygon=poly,
                 geom_type=(feat.get("geometry") or {}).get("type", ""),
             )
         )
+    if unlabelled:
+        LOG.warning("Skipped %d feature(s) without a stage in %s", unlabelled, path.name)
     return out
 
 
