@@ -87,6 +87,14 @@ def _upper_inclusive_unit(value: str) -> float:
     return number
 
 
+def _dropout_rate(value: str) -> float:
+    """A dropout probability in [0, 1); 0 turns dropout off."""
+    number = float(value)
+    if not 0.0 <= number < 1.0:
+        raise argparse.ArgumentTypeError(f"must be in [0, 1), got {number}")
+    return number
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return build_parser().parse_args(argv)
 
@@ -157,10 +165,10 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
              "checkpoint stores exactly these layers.",
     )
     parser.add_argument(
-        "--head-dropout", type=_unit_interval, default=None,
-        help="In (0, 1). 1.0 would zero the head's hidden layer outright, so the\n"
-             "logit collapses to a constant bias and a multi-hour run trains\n"
-             "something that cannot learn -- with the value baked into the run id.",
+        "--head-dropout", type=_dropout_rate, default=None,
+        help="In [0, 1); 0 turns dropout off. 1.0 would zero the head's hidden layer\n"
+             "outright, so the logit collapses to a constant bias and a multi-hour run\n"
+             "trains something that cannot learn -- with the value baked into the run id.",
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
