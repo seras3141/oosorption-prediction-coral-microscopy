@@ -90,7 +90,11 @@ def test_mining_knobs_only_affect_the_run_id_when_mining_is_on(changed: dict) ->
 
 @pytest.mark.parametrize(
     ("changed", "affects_run_id"),
-    [({"head_hidden_dim": 256}, True), ({"head_dropout": 0.5}, True)],
+    [
+        ({"head_hidden_dim": 256}, True),
+        ({"head_dropout": 0.5}, True),
+        ({"head_dropout": 0.0}, True),
+    ],
 )
 def test_head_geometry_is_fingerprinted_on_the_frozen_arm_only(
     changed: dict, affects_run_id: bool
@@ -481,6 +485,9 @@ def test_subsample_of_exactly_two_keeps_one_of_each() -> None:
         ["--hard-negative-pool-fraction", "1.2"],
         ["--min-oocyte-area-fraction", "1.2"],
         ["--max-val-tiles", "1"],
+        ["--head-dropout", "1"],
+        ["--head-dropout", "-0.1"],
+        ["--head-dropout", "nan"],
     ],
 )
 def test_proportions_and_caps_are_validated_at_parse_time(args: list[str]) -> None:
@@ -491,6 +498,39 @@ def test_proportions_and_caps_are_validated_at_parse_time(args: list[str]) -> No
 
     with pytest.raises(SystemExit):
         _parse_args(args)
+
+
+@pytest.mark.parametrize("zero", [0, -0.0])
+def test_every_spelling_of_zero_dropout_shares_one_run_id(zero: float) -> None:
+    def run_id(dropout: float) -> str:
+        return TrainingConfig(architecture="frozen_encoder", head_dropout=dropout).run_id()
+
+    assert run_id(zero) == run_id(0.0)
+
+
+def test_cli_negative_zero_dropout_shares_the_run_id_of_zero() -> None:
+    from scripts.train_tile_classifier import _parse_args, config_from_args
+
+    def run_id(flag: str) -> str:
+        args = _parse_args(["--architecture", "frozen_encoder", "--head-dropout", flag])
+        return config_from_args(args).run_id()
+
+    assert run_id("-0") == run_id("0")
+
+
+@pytest.mark.parametrize("dropout", [1.0, -0.1, float("nan")])
+def test_config_refuses_a_dropout_outside_zero_to_one(dropout: float) -> None:
+    with pytest.raises(ValueError, match="head_dropout"):
+        TrainingConfig(architecture="frozen_encoder", head_dropout=dropout)
+
+
+def test_head_dropout_zero_reaches_the_config_through_the_cv_cli() -> None:
+    from scripts.run_cross_validation import _parse_args
+    from scripts.train_tile_classifier import config_from_args
+
+    args = _parse_args(["--architecture", "frozen_encoder", "--head-dropout", "0"])
+
+    assert config_from_args(args).head_dropout == 0.0
 
 
 def test_a_failed_checkpoint_write_leaves_the_previous_one_intact(tmp_path: Path) -> None:

@@ -183,6 +183,10 @@ class TrainingConfig:
             # Head geometry only exists on the frozen arm.
             self.head_hidden_dim = DEFAULT_HEAD_HIDDEN_DIM
             self.head_dropout = DEFAULT_HEAD_DROPOUT
+        if not 0.0 <= self.head_dropout < 1.0:
+            raise ValueError(f"head_dropout must be in [0, 1), got {self.head_dropout}")
+        # json.dumps spells 0, 0.0, -0.0 differently.
+        self.head_dropout = abs(float(self.head_dropout))
         if self.label_rule == LABEL_RULE_CENTROID:
             # The centroid rule ignores the coverage threshold entirely, so two runs
             # differing only in it train on identical labels and must not be filed as
