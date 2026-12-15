@@ -102,7 +102,7 @@ def _has_undefined_fold(results: dict[str, Any]) -> bool:
     return any(
         fold.get("undefined") or fold.get("auprc") is None or fold.get("auprc_lift") is None
         for fold in results["per_fold"]
-    ) or results["summary"]["auprc_lift"]["mean"] is None
+    ) or results["summary"]["auprc_lift"]["mean"] is None or results["summary"]["auprc"]["mean"] is None
 
 
 def _fold_mean_lift(results: dict[str, Any]) -> float:
@@ -124,6 +124,8 @@ def noise_floor(runs: list[dict[str, Any]]) -> dict[str, Any]:
     per_fold_sd = {
         fold: statistics.stdev(f[fold]["auprc"] for f in folds) for fold in folds[0]
     }
+    if statistics.mean(lifts) == 0:
+        raise ValueError("the seeds' mean fold-mean lift is 0")
     noise = max(lifts) - min(lifts)
     return {
         "seeds": sorted(seeds),

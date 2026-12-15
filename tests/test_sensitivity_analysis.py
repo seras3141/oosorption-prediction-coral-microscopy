@@ -261,3 +261,17 @@ def test_labels_name_every_setting_that_tells_studies_apart():
 
 def _key(label):
     return tuple(sorted((k, str(v)) for k, v in label.items()))
+
+
+def test_a_run_without_a_mean_auprc_is_unusable():
+    run = _run("lr", [0.7, 0.9], lr=1e-3)
+    run["summary"]["auprc"]["mean"] = None
+    analysis = sa.analyse([*_floor_runs(), run])
+    assert analysis["unusable"] == [{"cv_run_id": "lr", "reason": "a fold's AUPRC is undefined"}]
+
+
+def test_a_zero_mean_lift_is_a_floor_problem_not_a_crash():
+    runs = [_run(f"s{seed}", [0.0, 0.0], seed=seed) for seed in (42, 43)]
+    study = _only_study(runs)
+    assert study["floor"] is None
+    assert "mean fold-mean lift is 0" in study["floor_problem"]
