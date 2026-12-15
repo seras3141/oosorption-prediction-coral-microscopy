@@ -101,7 +101,7 @@ def test_refuses_to_replace_tables_without_overwrite(cv_dir, tmp_path):
 
 
 def test_an_empty_cv_directory_is_refused(tmp_path):
-    with pytest.raises(SystemExit, match="no readable cv_results.json"):
+    with pytest.raises(SystemExit, match="no cv_results.json"):
         cli.main(["--cv-dir", str(tmp_path), "--output-dir", str(tmp_path / "out")])
 
 
@@ -254,3 +254,15 @@ def test_a_non_finite_swept_setting_is_left_out(cv_dir, tmp_path):
     cli.main(["--cv-dir", str(cv_dir), "--output-dir", str(out_dir)])
     skipped = _read(out_dir, "skipped_runs").set_index("cv_run_id")
     assert "config.head_dropout" in skipped.loc["lr", "reason"]
+
+
+def test_only_unreadable_results_still_publish_the_reasons(tmp_path):
+    cv_dir = tmp_path / "cv"
+    (cv_dir / "broken").mkdir(parents=True)
+    (cv_dir / "broken" / "cv_results.json").write_text("{", encoding="utf-8")
+    out_dir = tmp_path / "out"
+    assert cli.main(["--cv-dir", str(cv_dir), "--output-dir", str(out_dir)]) == 0
+    skipped = _read(out_dir, "skipped_runs").set_index("cv_run_id")
+    assert skipped.loc["broken", "reason"].startswith("unreadable ")
+    assert _read(out_dir, "noise_floors").empty
+    assert _read(out_dir, "sensitivity_rows").empty

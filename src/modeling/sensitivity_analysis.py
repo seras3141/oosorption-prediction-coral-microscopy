@@ -98,6 +98,19 @@ def _per_fold(results: dict[str, Any]) -> dict[int, dict[str, Any]]:
     return {fold["fold"]: fold for fold in results["per_fold"]}
 
 
+def _evaluation_problem(results: dict[str, Any]) -> str | None:
+    """Why a run's evaluation cannot be matched to another's, if it cannot."""
+    for field in ("augmentation", "fold_manifest_sha256"):
+        if not isinstance(results.get(field), str):
+            return f"no {field} recorded"
+    folds = [fold["fold"] for fold in results["per_fold"]]
+    if not folds:
+        return "no folds"
+    if len(set(folds)) < len(folds):
+        return f"a fold appears more than once: {sorted(folds)}"
+    return None
+
+
 def _has_undefined_fold(results: dict[str, Any]) -> bool:
     return any(
         fold.get("undefined") or fold.get("auprc") is None or fold.get("auprc_lift") is None
@@ -231,6 +244,8 @@ def analyse(results: list[dict[str, Any]]) -> dict[str, Any]:
         elif missing:
             unusable.append({"cv_run_id": run["cv_run_id"],
                              "reason": "config lacks " + ", ".join(missing)})
+        elif problem := _evaluation_problem(run):
+            unusable.append({"cv_run_id": run["cv_run_id"], "reason": problem})
         elif _has_undefined_fold(run):
             unusable.append({"cv_run_id": run["cv_run_id"], "reason": "a fold's AUPRC is undefined"})
         else:

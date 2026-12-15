@@ -275,3 +275,26 @@ def test_a_zero_mean_lift_is_a_floor_problem_not_a_crash():
     study = _only_study(runs)
     assert study["floor"] is None
     assert "mean fold-mean lift is 0" in study["floor_problem"]
+
+
+@pytest.mark.parametrize("change, reason", [
+    (lambda run: run.pop("augmentation"), "no augmentation recorded"),
+    (lambda run: run.update(fold_manifest_sha256=None), "no fold_manifest_sha256 recorded"),
+    (lambda run: run.update(per_fold=[]), "no folds"),
+    (lambda run: run["per_fold"][1].update(fold=1), "a fold appears more than once: [1, 1]"),
+])
+def test_a_run_whose_evaluation_cannot_be_matched_is_unusable(change, reason):
+    run = _run("lr", [0.7, 0.9], lr=1e-3)
+    change(run)
+    analysis = sa.analyse([*_floor_runs(), run])
+    assert analysis["unusable"] == [{"cv_run_id": "lr", "reason": reason}]
+    assert analysis["studies"][0]["rows"] == []
+
+
+def test_two_runs_without_evaluation_fields_are_not_grouped_together():
+    runs = _floor_runs()
+    for run in runs:
+        del run["fold_manifest_sha256"]
+    analysis = sa.analyse(runs)
+    assert analysis["studies"] == []
+    assert len(analysis["unusable"]) == 3

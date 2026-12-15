@@ -150,8 +150,8 @@ def main(argv: list[str] | None = None) -> int:
         for path in (out_dir, out_dir.with_name(out_dir.name + ".previous")):
             refuse_unless_only_tables(path)
     results, unreadable = load_cv_results(cv_dir)
-    if not results:
-        raise SystemExit(f"no readable cv_results.json under {cv_dir}")
+    if not results and not unreadable:
+        raise SystemExit(f"no cv_results.json under {cv_dir}")
     analysis = analyse(results)
     tables = build_tables(analysis, unreadable)
     out_dir = publish_directory(out_dir,
