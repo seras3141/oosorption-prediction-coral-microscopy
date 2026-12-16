@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import statistics
 from collections import defaultdict
 from typing import Any
@@ -32,6 +33,16 @@ MINING_SETTINGS = ("warmup_epochs", "hard_negative_pool_fraction", "hard_negativ
 MINING_ON_DEFAULTS = {"warmup_epochs": 3, "hard_negative_pool_fraction": 0.25,
                       "hard_negative_share": 0.5}
 NOT_COMPARED = ("seed", "output_dir")
+REQUIRED_CONFIG_FIELDS = (
+    "architecture", "encoder_name", "tile_size", "label_rule", "min_oocyte_area_fraction",
+    "epochs", "patience", "batch_size", "lr", "weight_decay", "positive_fraction",
+    "hard_negative_mining", "warmup_epochs", "hard_negative_pool_fraction", "hard_negative_share",
+    "head_hidden_dim", "head_dropout", "seed", "num_workers", "max_train_slides",
+    "max_batches_per_epoch", "max_val_tiles", "split_manifest_path", "split_manifest_sha256",
+    "embedding_cache_dir", "embedding_cache_sha256", "quadrant_pooling", "excluded_cuts",
+    "known_empty_cuts", "cut_exclusions_applied", "output_dir",
+)
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 def verdict(ratio: float) -> str:
@@ -100,9 +111,11 @@ def _per_fold(results: dict[str, Any]) -> dict[int, dict[str, Any]]:
 
 def _evaluation_problem(results: dict[str, Any]) -> str | None:
     """Why a run's evaluation cannot be matched to another's, if it cannot."""
-    for field in ("augmentation", "fold_manifest_sha256"):
-        if not isinstance(results.get(field), str):
-            return f"no {field} recorded"
+    augmentation, manifest_sha256 = results.get("augmentation"), results.get("fold_manifest_sha256")
+    if not isinstance(augmentation, str) or not augmentation:
+        return "no augmentation recorded"
+    if not isinstance(manifest_sha256, str) or not SHA256_HEX.fullmatch(manifest_sha256):
+        return f"fold_manifest_sha256 is not a SHA-256 digest: {manifest_sha256!r}"
     folds = [fold["fold"] for fold in results["per_fold"]]
     if not folds:
         return "no folds"
@@ -238,7 +251,7 @@ def analyse(results: list[dict[str, Any]]) -> dict[str, Any]:
     unusable = []
     for run in results:
         config = recorded_config(run)
-        missing = [key for key in (*SWEPT_PARAMETERS, *MINING_SETTINGS, "seed") if key not in config]
+        missing = [key for key in REQUIRED_CONFIG_FIELDS if key not in config]
         if run.get("is_partial") or run.get("is_subset_run"):
             unusable.append({"cv_run_id": run["cv_run_id"], "reason": "partial or subset run"})
         elif missing:

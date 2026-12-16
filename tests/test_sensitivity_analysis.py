@@ -26,6 +26,7 @@ def _config(**overrides):
         "hard_negative_mining": False, "warmup_epochs": 0, "hard_negative_pool_fraction": 0.0,
         "hard_negative_share": 0.0, "head_hidden_dim": 512, "head_dropout": 0.25, "seed": 42,
         "num_workers": 7, "quadrant_pooling": "mean", "output_dir": "data/tile_classifier_cv/runs",
+        "max_train_slides": None, "max_batches_per_epoch": None, "max_val_tiles": None,
     }
     config.update(overrides)
     return config
@@ -197,6 +198,19 @@ def test_partial_runs_and_incomplete_configs_are_unusable():
     ]
 
 
+def test_every_training_config_field_is_required():
+    assert set(sa.REQUIRED_CONFIG_FIELDS) == {f.name for f in dataclasses.fields(TrainingConfig)}
+
+
+@pytest.mark.parametrize("field", ["epochs", "num_workers", "label_rule", "max_val_tiles"])
+def test_a_run_missing_a_training_setting_is_unusable(field):
+    run = _run("lr", [0.7, 0.9], lr=1e-3)
+    del run["config"][field]
+    analysis = sa.analyse([*_floor_runs(), run])
+    assert analysis["unusable"] == [{"cv_run_id": "lr", "reason": f"config lacks {field}"}]
+    assert analysis["studies"][0]["rows"] == []
+
+
 def test_a_repeated_seed_costs_its_study_the_floor_but_not_the_analysis():
     runs = _floor_runs()
     runs[2]["config"]["seed"] = 43
@@ -279,7 +293,13 @@ def test_a_zero_mean_lift_is_a_floor_problem_not_a_crash():
 
 @pytest.mark.parametrize("change, reason", [
     (lambda run: run.pop("augmentation"), "no augmentation recorded"),
-    (lambda run: run.update(fold_manifest_sha256=None), "no fold_manifest_sha256 recorded"),
+    (lambda run: run.update(augmentation=""), "no augmentation recorded"),
+    (lambda run: run.update(fold_manifest_sha256=None),
+     "fold_manifest_sha256 is not a SHA-256 digest: None"),
+    (lambda run: run.update(fold_manifest_sha256="manifest"),
+     "fold_manifest_sha256 is not a SHA-256 digest: 'manifest'"),
+    (lambda run: run.update(fold_manifest_sha256="F" * 64),
+     f"fold_manifest_sha256 is not a SHA-256 digest: {'F' * 64!r}"),
     (lambda run: run.update(per_fold=[]), "no folds"),
     (lambda run: run["per_fold"][1].update(fold=1), "a fold appears more than once: [1, 1]"),
 ])

@@ -25,6 +25,7 @@ CONFIG = {
     "warmup_epochs": 0, "hard_negative_pool_fraction": 0.0, "hard_negative_share": 0.0,
     "head_hidden_dim": 512, "head_dropout": 0.25, "seed": 42, "num_workers": 7,
     "quadrant_pooling": "mean", "output_dir": "data/tile_classifier_cv/runs",
+    "max_train_slides": None, "max_batches_per_epoch": None, "max_val_tiles": None,
 }
 
 
