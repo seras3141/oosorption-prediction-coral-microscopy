@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, NamedTuple
 
 from shapely.geometry import box
@@ -44,12 +45,19 @@ from shapely.ops import unary_union
 from shapely.strtree import STRtree
 
 from src.data_preparation.annotation_geometry import BrokenOutlineError, canonical_geometry
+from src.data_preparation.annotations import extract_stage
 
 LOG = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_MIN_OOCYTE_AREA_FRACTION: float = 0.05
 FEATURE_COLLECTION = "FeatureCollection"
+
+ALL_STAGES = "all"
+STAGE_GROUPS: dict[str, frozenset[int]] = {
+    "stage_0": frozenset({0}),
+    "stage_1_4": frozenset({1, 2, 3, 4}),
+}
 
 LABEL_POSITIVE = "positive"
 LABEL_AMBIGUOUS = "ambiguous"
@@ -208,9 +216,32 @@ def oocyte_area_fractions_for_manifest(
     dict of str to float
         ``tile_id`` to covered fraction in ``[0.0, 1.0]``, one entry per measured tile.
     """
+    return area_fractions_by_stage_for_manifest(
+        manifest,
+        annotations_geojson_path,
+        {ALL_STAGES: None},
+        tile_sizes=tile_sizes,
+        manifest_path=manifest_path,
+    )[ALL_STAGES]
+
+
+def area_fractions_by_stage_for_manifest(
+    manifest: dict[str, Any],
+    annotations_geojson_path: str | Path,
+    stage_groups: Mapping[str, frozenset[int] | None],
+    tile_sizes: tuple[int, ...] | None = None,
+    manifest_path: Path | None = None,
+) -> dict[str, dict[str, float]]:
+    """Per group name, each tile's coverage by that group's stages.
+
+    A group of ``None`` counts every annotation, including those with no parseable stage.
+
+    >>> STAGE_GROUPS["stage_1_4"]
+    frozenset({1, 2, 3, 4})
+    """
     geojson_path = _resolve_repo_path(annotations_geojson_path)
     _check_same_cut(manifest, manifest_path, geojson_path)
-    polygons = load_annotation_polygons(geojson_path)
+    features = load_annotation_features(geojson_path)
 
     tiles = [
         tile
@@ -220,6 +251,23 @@ def oocyte_area_fractions_for_manifest(
     # Validate every bbox before measuring, so a malformed manifest fails the same way
     # whether or not its cut happens to have annotations.
     tile_boxes = [_tile_box(tile) for tile in tiles]
+    return {
+        name: _covered_fractions(
+            tiles,
+            tile_boxes,
+            [
+                feature.polygon
+                for feature in features
+                if stages is None or extract_stage(feature.properties) in stages
+            ],
+        )
+        for name, stages in stage_groups.items()
+    }
+
+
+def _covered_fractions(
+    tiles: list[dict[str, Any]], tile_boxes: list[BaseGeometry], polygons: list[BaseGeometry]
+) -> dict[str, float]:
     if not polygons:
         return {tile["tile_id"]: 0.0 for tile in tiles}
 
