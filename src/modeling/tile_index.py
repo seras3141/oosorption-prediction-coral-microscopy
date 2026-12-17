@@ -18,9 +18,10 @@ from src.modeling.tile_labels import (
     LABEL_AMBIGUOUS,
     LABEL_NEGATIVE,
     LABEL_POSITIVE,
+    STAGE_GROUPS,
+    area_fractions_by_stage_for_manifest,
     label_for_area_fraction,
     load_annotation_polygons,
-    oocyte_area_fractions_for_manifest,
 )
 
 LOG = logging.getLogger(__name__)
@@ -35,6 +36,11 @@ LABEL_RULE_AREA = "area"
 LABEL_RULE_CENTROID = "centroid"
 LABEL_RULES = (LABEL_RULE_AREA, LABEL_RULE_CENTROID)
 
+COVERAGE_COLUMNS: dict[str, frozenset[int] | None] = {
+    "oocyte_area_fraction": None,
+    **{f"{group}_area_fraction": stages for group, stages in STAGE_GROUPS.items()},
+}
+
 INDEX_COLUMNS = (
     "tile_id",
     "png_path",
@@ -44,6 +50,8 @@ INDEX_COLUMNS = (
     "n_oocytes",
     "tissue_fraction",
     "oocyte_area_fraction",
+    "stage_0_area_fraction",
+    "stage_1_4_area_fraction",
     "label",
     "is_ambiguous",
     "split",
@@ -91,6 +99,8 @@ def load_tile_index(
     pandas.DataFrame
         Columns :data:`INDEX_COLUMNS`. ``label`` is ``"positive"``, ``"ambiguous"`` or
         ``"negative"``; ``is_ambiguous`` repeats it as the flag callers filter on.
+        ``stage_0_area_fraction`` and ``stage_1_4_area_fraction`` split the coverage by
+        stage; like ``oocyte_area_fraction`` they are ``None`` under the centroid rule.
 
     Raises
     ------
@@ -172,12 +182,13 @@ def load_tile_index(
                 "oocytes. A saved run indexes with the list it recorded."
             )
 
-        fractions: dict[str, float] = {}
+        fractions: dict[str, dict[str, float]] = {}
         if label_rule == LABEL_RULE_AREA:
             # Reuse the parsed manifest; it is huge.
-            fractions = oocyte_area_fractions_for_manifest(
+            fractions = area_fractions_by_stage_for_manifest(
                 manifest,
                 geojson_path,
+                COVERAGE_COLUMNS,
                 tile_sizes=tuple(wanted),
                 manifest_path=Path(manifest_path),
             )
@@ -187,7 +198,11 @@ def load_tile_index(
                 continue
             # Per tile: tileless slides must trip guard.
             seen_stems.add(stem)
-            fraction = fractions.get(tile["tile_id"]) if fractions else None
+            coverage = {
+                column: fractions[column].get(tile["tile_id"]) if fractions else None
+                for column in COVERAGE_COLUMNS
+            }
+            fraction = coverage["oocyte_area_fraction"]
             label = _label_for_tile(tile, fraction, label_rule, min_oocyte_area_fraction)
             rows.append(
                 {
@@ -198,7 +213,7 @@ def load_tile_index(
                     "tile_size": tile["tile_size"],
                     "n_oocytes": tile["n_oocytes"],
                     "tissue_fraction": tile["tissue_fraction"],
-                    "oocyte_area_fraction": fraction,
+                    **coverage,
                     "label": label,
                     "is_ambiguous": label == LABEL_AMBIGUOUS,
                     "split": assigned,

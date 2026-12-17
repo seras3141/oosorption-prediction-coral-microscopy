@@ -16,6 +16,8 @@ from src.modeling.tile_labels import (
     LABEL_AMBIGUOUS,
     LABEL_NEGATIVE,
     LABEL_POSITIVE,
+    STAGE_GROUPS,
+    area_fractions_by_stage_for_manifest,
     compute_oocyte_area_fractions,
     label_for_area_fraction,
     load_annotation_polygons,
@@ -33,7 +35,11 @@ def _square(x0: float, y0: float, x1: float, y1: float) -> list[list[float]]:
     return [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]
 
 
-def _feature(coords: list[list[float]], geometry_type: str = "LineString") -> dict:
+def _feature(
+    coords: list[list[float]],
+    geometry_type: str = "LineString",
+    name: str = "Oosorption Stage 0",
+) -> dict:
     if geometry_type == "LineString":
         geometry = {"type": "LineString", "coordinates": coords}
     elif geometry_type == "Polygon":
@@ -42,7 +48,7 @@ def _feature(coords: list[list[float]], geometry_type: str = "LineString") -> di
         raise AssertionError(f"unexpected geometry_type {geometry_type!r}")
     return {
         "type": "Feature",
-        "properties": {"name": "Oosorption Stage 0"},
+        "properties": {"name": name},
         "geometry": geometry,
     }
 
@@ -408,3 +414,40 @@ def test_parsed_manifest_entry_point_matches_the_path_one(tmp_path: Path) -> Non
     )
 
     assert from_path == from_dict
+
+
+def test_coverage_is_split_by_stage_and_unstaged_annotations_count_only_in_the_total(
+    tmp_path: Path,
+) -> None:
+    tiles = [_tile("stage0", 0, 0, 512), _tile("stage3", 1024, 0, 512), _tile("unstaged", 2048, 0, 512)]
+    features = [
+        _feature(_square(0, 0, 512, 512)),
+        _feature(_square(1024, 0, 1536, 512), name="Oosorption Stage 3"),
+        _feature(_square(2048, 0, 2560, 512), name="no stage here"),
+    ]
+    manifest_path, geojson_path = _fixture(tmp_path, tiles, features)
+    manifest = json.loads(manifest_path.read_text())
+
+    fractions = area_fractions_by_stage_for_manifest(
+        manifest, geojson_path, {"all": None, **STAGE_GROUPS}
+    )
+
+    assert fractions["all"] == pytest.approx({"stage0": 1.0, "stage3": 1.0, "unstaged": 1.0})
+    assert fractions["stage_0"] == pytest.approx({"stage0": 1.0, "stage3": 0.0, "unstaged": 0.0})
+    assert fractions["stage_1_4"] == pytest.approx({"stage0": 0.0, "stage3": 1.0, "unstaged": 0.0})
+
+
+def test_each_stage_group_unions_its_own_overlapping_annotations(tmp_path: Path) -> None:
+    tiles = [_tile("t", 0, 0, 512)]
+    features = [
+        _feature(_square(0, 0, 512, 256), name="Oosorption Stage 3"),
+        _feature(_square(0, 0, 512, 256), name="Oosorption Stage 4"),
+    ]
+    manifest_path, geojson_path = _fixture(tmp_path, tiles, features)
+
+    fractions = area_fractions_by_stage_for_manifest(
+        json.loads(manifest_path.read_text()), geojson_path, STAGE_GROUPS
+    )
+
+    assert fractions["stage_1_4"]["t"] == pytest.approx(0.5)
+    assert fractions["stage_0"]["t"] == 0.0

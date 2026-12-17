@@ -468,3 +468,26 @@ def test_a_slide_is_named_as_excluded_when_its_other_cuts_lack_the_size(tmp_path
     with pytest.raises(ValueError, match=r"Every cut of SLIDE_A at these sizes is excluded"):
         load_tile_index(**paths, tile_sizes=(512,),
                         cut_exclusions=_exclusions(excluded=["SLIDE_A_cut000"]))
+
+
+def test_coverage_is_split_by_stage_under_the_area_rule(tmp_path: Path) -> None:
+    paths = _corpus(tmp_path)
+    geojson = tmp_path / "data" / "cuts" / "SLIDE_A" / "SLIDE_A_cut000_annotations.geojson"
+    collection = json.loads(geojson.read_text())
+    collection["features"][0]["properties"]["name"] = "Oosorption Stage 3"
+    _write_json(geojson, collection)
+
+    index = load_tile_index(**paths, tile_sizes=(512,)).set_index("tile_id")
+
+    late = index.loc["SLIDE_A_cut000_s0512_r0000_c0000"]
+    early = index.loc["SLIDE_B_cut000_s0512_r0000_c0000"]
+    assert (late["stage_0_area_fraction"], late["stage_1_4_area_fraction"]) == (0.0, 1.0)
+    assert (early["stage_0_area_fraction"], early["stage_1_4_area_fraction"]) == (1.0, 0.0)
+    assert late["label"] == early["label"] == "positive"
+
+
+def test_centroid_rule_reports_no_stage_coverage(tmp_path: Path) -> None:
+    index = load_tile_index(**_corpus(tmp_path), tile_sizes=(512,), label_rule="centroid")
+
+    assert index["stage_0_area_fraction"].isna().all()
+    assert index["stage_1_4_area_fraction"].isna().all()
