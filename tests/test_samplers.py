@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -537,3 +538,76 @@ def test_epoch_length_comes_from_the_hard_pool_when_it_supplies_every_slot() -> 
     negatives_per_batch = 20 - sampler.positives_per_batch
     assert len(sampler) == max(1, len(pool) // negatives_per_batch)
     assert len(sampler) < len(NEGATIVES) // negatives_per_batch
+
+
+STAGE_1_4 = [0, 1, 2, 3]
+
+
+def test_without_stage_1_4_sampling_batches_are_those_drawn_before_it_existed() -> None:
+    sampler = _sampler()
+    batches = [batch for _ in range(3) for batch in sampler]
+    sampler.set_hard_negatives([index / 200 for index in range(200)], pool_fraction=0.2)
+    batches += [batch for _ in range(2) for batch in sampler]
+
+    digest = hashlib.sha256(json.dumps(batches).encode()).hexdigest()
+
+    assert digest == "ad2a19437e2ac2529f7a79c32ce861b6625279ccb7fe642116ef1c747229e406"
+
+
+def test_every_batch_draws_the_stage_1_4_share_of_its_positives_exactly() -> None:
+    sampler = _sampler(stage_1_4_positions=STAGE_1_4, stage_1_4_share=0.4)
+    others = set(POSITIVES) - set(STAGE_1_4)
+
+    for _ in range(5):
+        for batch in sampler:
+            assert sum(1 for p in batch if p in STAGE_1_4) == 2
+            assert sum(1 for p in batch if p in others) == 3
+
+
+def test_each_positive_pool_is_cycled_before_any_tile_repeats() -> None:
+    stage_1_4, others = list(range(14)), list(range(14, 20))
+    sampler = _sampler(stage_1_4_positions=stage_1_4, stage_1_4_share=0.4)
+
+    batches = [batch for _ in range(5) for batch in sampler]
+    stage_drawn = [p for batch in batches for p in batch if p in stage_1_4]
+    other_drawn = [p for batch in batches for p in batch if p in others]
+
+    for start in range(0, 4 * len(stage_1_4), len(stage_1_4)):
+        assert sorted(stage_drawn[start:start + len(stage_1_4)]) == stage_1_4
+    for start in range(0, 4 * len(others), len(others)):
+        assert sorted(other_drawn[start:start + len(others)]) == others
+
+
+def test_composition_log_records_the_stage_1_4_count_only_when_sampling_by_stage(
+    tmp_path: Path,
+) -> None:
+    staged = _sampler(stage_1_4_positions=STAGE_1_4, stage_1_4_share=0.4,
+                      composition_log_path=tmp_path / "staged.jsonl")
+    plain = _sampler(composition_log_path=tmp_path / "plain.jsonl")
+    for sampler in (staged, plain):
+        for _batch in sampler:
+            pass
+
+    staged_records = [json.loads(line) for line in (tmp_path / "staged.jsonl").read_text().splitlines()]
+    plain_records = [json.loads(line) for line in (tmp_path / "plain.jsonl").read_text().splitlines()]
+    assert all(r["n_stage_1_4_positive"] == 2 and r["requested_stage_1_4_share"] == 0.4
+               for r in staged_records)
+    assert not any("n_stage_1_4_positive" in r for r in plain_records)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"stage_1_4_positions": STAGE_1_4}, "must be given together"),
+        ({"stage_1_4_share": 0.4}, "must be given together"),
+        ({"stage_1_4_positions": [0, 25], "stage_1_4_share": 0.4}, "not positive"),
+        ({"stage_1_4_positions": STAGE_1_4, "stage_1_4_share": 0.0}, r"open interval \(0, 1\)"),
+        ({"stage_1_4_positions": STAGE_1_4, "stage_1_4_share": 0.05}, "at least one slot"),
+        ({"stage_1_4_positions": STAGE_1_4, "stage_1_4_share": 0.95}, "at least one slot"),
+        ({"stage_1_4_positions": [0], "stage_1_4_share": 0.4}, "1 distinct Stage 1–4"),
+        ({"stage_1_4_positions": list(range(18)), "stage_1_4_share": 0.4}, "2 distinct other"),
+    ],
+)
+def test_invalid_stage_1_4_sampling_is_refused(kwargs: dict, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        _sampler(**kwargs)
