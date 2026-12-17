@@ -138,7 +138,7 @@ class OverlapPair:
 
 
 def overlap_pairs(shapes: dict[int, BaseGeometry | None]) -> list[OverlapPair]:
-    """Every pair of annotations sharing area; ``shapes`` is keyed by feature number.
+    """Every pair of annotations sharing area, NaN where not computable; keyed by feature.
 
     Examples
     --------
@@ -154,7 +154,10 @@ def overlap_pairs(shapes: dict[int, BaseGeometry | None]) -> list[OverlapPair]:
             continue
         shared, grid_size = _shared_area(first_shape, second_shape)
         if shared is None:
-            LOG.warning("annotations %s and %s: overlap could not be computed", first, second)
+            if _may_meet(first_shape, second_shape):
+                LOG.warning("annotations %s and %s: overlap could not be computed",
+                            first, second)
+                pairs.append(OverlapPair(first, second, math.nan))
             continue
         if grid_size is not None:
             LOG.warning("annotations %s and %s: overlap computed on a %s px grid",
@@ -172,6 +175,13 @@ def _bounds_meet(first: BaseGeometry, second: BaseGeometry) -> bool:
             and first_min_y <= second_max_y and second_min_y <= first_max_y)
 
 
+def _may_meet(first: BaseGeometry, second: BaseGeometry) -> bool:
+    try:
+        return bool(first.relate_pattern(second, "T********"))
+    except ShapelyError:
+        return True
+
+
 def _shared_area(first: BaseGeometry, second: BaseGeometry
                  ) -> tuple[float | None, float | None]:
     for grid_size in (None, OVERLAP_RETRY_GRID_PX):
@@ -183,9 +193,11 @@ def _shared_area(first: BaseGeometry, second: BaseGeometry
 
 
 def largest_overlaps(pairs: list[OverlapPair]) -> dict[int, OverlapPair]:
-    """For each annotation in a pair, the pair with the largest share."""
+    """For each annotation in a computed pair, the pair with the largest share."""
     largest: dict[int, OverlapPair] = {}
     for pair in pairs:
+        if math.isnan(pair.share):
+            continue
         for key in (pair.first, pair.second):
             if key not in largest or pair.share > largest[key].share:
                 largest[key] = pair

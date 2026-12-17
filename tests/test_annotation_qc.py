@@ -478,14 +478,37 @@ def test_only_pairs_whose_bounding_boxes_meet_are_intersected(monkeypatch) -> No
     assert calls == [((0, 0, 10, 10), (10, 0, 20, 10))]
 
 
-def test_an_overlap_shapely_cannot_compute_is_logged_and_skipped(monkeypatch, caplog) -> None:
+def test_an_overlap_shapely_cannot_compute_is_logged_and_kept_as_nan(monkeypatch,
+                                                                     caplog) -> None:
     def fail(*args, **kwargs):
         raise GEOSException("TopologyException")
 
     monkeypatch.setattr(annotation_qc, "intersection", fail)
 
-    assert overlap_pairs({1: box(0, 0, 10, 10), 2: box(5, 0, 15, 10)}) == []
+    [pair] = overlap_pairs({1: box(0, 0, 10, 10), 2: box(5, 0, 15, 10)})
+
+    assert (pair.first, pair.second) == (1, 2)
+    assert math.isnan(pair.share)
     assert "annotations 1 and 2: overlap could not be computed" in caplog.text
+
+
+def test_shapes_that_do_not_meet_are_no_uncomputed_pair(monkeypatch) -> None:
+    def fail(*args, **kwargs):
+        raise GEOSException("TopologyException")
+
+    monkeypatch.setattr(annotation_qc, "intersection", fail)
+    ell = Polygon([(0, 0), (10, 0), (10, 2), (2, 2), (2, 10), (0, 10)])
+
+    assert overlap_pairs({0: ell, 1: box(5, 5, 9, 9)}) == []
+    assert overlap_pairs({0: box(0, 0, 10, 10), 1: box(10, 0, 20, 10)}) == []
+
+
+def test_the_largest_overlap_comes_from_the_computed_pairs() -> None:
+    largest = largest_overlaps([OverlapPair(0, 1, 0.5), OverlapPair(0, 2, math.nan),
+                                OverlapPair(0, 3, 0.2)])
+
+    assert largest[0] == OverlapPair(0, 1, 0.5)
+    assert 2 not in largest
 
 
 @pytest.mark.filterwarnings("error")
