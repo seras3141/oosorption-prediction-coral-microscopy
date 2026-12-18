@@ -47,6 +47,7 @@ def test_run_id_starts_with_the_axes_this_milestone_compares() -> None:
         {"label_rule": "centroid"},
         {"hard_negative_mining": True},
         {"positive_fraction": 0.5},
+        {"oosorption_share": 0.25},
         {"batch_size": 32},
         {"lr": 1e-3},
         {"weight_decay": 1e-3},
@@ -782,3 +783,102 @@ def test_a_checkpoint_config_is_refused_once_its_manifest_changes(tmp_path: Path
 
 def test_the_v1_default_is_never_hashed_into_the_run_id() -> None:
     assert TrainingConfig().split_manifest_sha256 is None
+
+
+def _stage_dataset(rows: list[tuple[str, float]]):
+    from types import SimpleNamespace
+
+    labels, fractions = zip(*rows)
+    return SimpleNamespace(index=pd.DataFrame(
+        {"label": list(labels), "stage_1_4_area_fraction": list(fractions)}
+    ))
+
+
+def test_the_sampler_gets_exactly_the_positives_with_enough_stage_1_4_coverage() -> None:
+    from src.modeling.train_tile_classifier import _stage_1_4_sampling
+
+    dataset = _stage_dataset([
+        ("positive", 0.30), ("positive", 0.02), ("positive", 0.05), ("negative", 0.0),
+        ("positive", 0.0),
+    ])
+
+    arguments = _stage_1_4_sampling(dataset, TrainingConfig(oosorption_share=0.25))
+
+    assert arguments == {"stage_1_4_positions": [0, 2], "stage_1_4_share": 0.25}
+
+
+def test_stage_1_4_sampling_is_off_by_default() -> None:
+    from src.modeling.train_tile_classifier import _stage_1_4_sampling
+
+    assert _stage_1_4_sampling(_stage_dataset([("positive", 0.3)]), TrainingConfig()) == {}
+
+
+def test_a_stage_1_4_share_with_no_stage_1_4_tile_in_training_fails() -> None:
+    from src.modeling.train_tile_classifier import _stage_1_4_sampling
+
+    dataset = _stage_dataset([("positive", 0.02), ("negative", 0.0)])
+    with pytest.raises(ValueError, match="no training tile holds Stage 1–4"):
+        _stage_1_4_sampling(dataset, TrainingConfig(oosorption_share=0.25))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"oosorption_share": 0.0}, r"must be in \(0, 1\)"),
+        ({"oosorption_share": 1.0}, r"must be in \(0, 1\)"),
+        ({"oosorption_share": 0.25, "label_rule": "centroid"}, "needs the area label rule"),
+        ({"oosorption_share": 0.1, "batch_size": 16}, "gives 0 of 4 positive slots"),
+        ({"oosorption_share": 0.95, "batch_size": 16}, "gives 4 of 4 positive slots"),
+    ],
+)
+def test_invalid_stage_1_4_share_is_refused(overrides: dict, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        TrainingConfig(**overrides)
+
+
+def test_the_stage_1_4_share_reaches_the_config_from_the_command_line() -> None:
+    from scripts.train_tile_classifier import _parse_args, config_from_args
+
+    assert config_from_args(_parse_args([])).oosorption_share is None
+    config = config_from_args(_parse_args(["--oosorption-share", "0.5"]))
+    assert config.oosorption_share == 0.5
+    with pytest.raises(SystemExit):
+        _parse_args(["--oosorption-share", "1.0"])
+
+
+def test_train_hands_the_stage_1_4_positives_to_the_sampler(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import src.modeling.train_tile_classifier as module
+
+    class _SamplerBuilt(Exception):
+        pass
+
+    captured: dict = {}
+
+    def _sampler(*args, **kwargs):
+        captured.update(kwargs)
+        raise _SamplerBuilt
+
+    dataset = _stage_dataset([("positive", 0.3), ("positive", 0.0), ("negative", 0.0)])
+    dataset.positive_positions = lambda: [0, 1]
+    dataset.negative_positions = lambda: [2]
+    monkeypatch.setattr(module, "build_model", lambda config, cache=None: object())
+    monkeypatch.setattr(module, "prepare_splits", lambda config: {})
+    monkeypatch.setattr(module, "_image_datasets", lambda config, splits: (dataset, dataset, dataset))
+    monkeypatch.setattr(module, "ForcedRatioBatchSampler", _sampler)
+
+    with pytest.raises(_SamplerBuilt):
+        module.train(TrainingConfig(oosorption_share=0.25, output_dir=str(tmp_path)))
+
+    assert captured["stage_1_4_positions"] == [0]
+    assert captured["stage_1_4_share"] == 0.25
+
+
+def test_a_zero_threshold_still_leaves_stage_0_only_tiles_out_of_the_oosorption_pool() -> None:
+    from src.modeling.train_tile_classifier import _stage_1_4_sampling
+
+    dataset = _stage_dataset([("positive", 0.0), ("positive", 0.01)])
+    config = TrainingConfig(min_oocyte_area_fraction=0.0, oosorption_share=0.25)
+
+    assert _stage_1_4_sampling(dataset, config)["stage_1_4_positions"] == [1]

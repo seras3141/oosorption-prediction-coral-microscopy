@@ -147,6 +147,11 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--positive-fraction", type=_unit_interval, default=0.25)
     parser.add_argument(
+        "--oosorption-share", type=_unit_interval, default=None,
+        help="Share of each batch's positives drawn from tiles whose Stage 1–4 (oosorption) "
+             "coverage meets the positive threshold.",
+    )
+    parser.add_argument(
         "--hard-negative-mining", action="store_true",
         help="Refused under the centroid label rule, which it would train on the noise of.",
     )
@@ -216,6 +221,7 @@ def config_from_args(args: argparse.Namespace) -> TrainingConfig:
         lr=args.lr,
         weight_decay=args.weight_decay,
         positive_fraction=args.positive_fraction,
+        oosorption_share=args.oosorption_share,
         hard_negative_mining=args.hard_negative_mining,
         warmup_epochs=args.warmup_epochs,
         hard_negative_pool_fraction=args.hard_negative_pool_fraction,

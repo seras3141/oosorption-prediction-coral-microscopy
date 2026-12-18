@@ -210,6 +210,7 @@ def test_overwrite_refuses_a_directory_named_like_a_table(cv_dir, tmp_path):
     (("config", "lr"), "1e-3"),
     (("config", "hard_negative_mining"), 1),
     (("config", "batch_size"), 64.0),
+    (("config", "oosorption_share"), "0.25"),
 ])
 def test_a_mistyped_field_is_left_out_not_fatal(cv_dir, tmp_path, path, value):
     target = cv_dir / "lr" / "cv_results.json"

@@ -114,6 +114,12 @@ class ForcedRatioBatchSampler:
     label_rule : str, optional
         The label rule the index was built under, one of :data:`LABEL_RULES`. Held so
         that :meth:`set_hard_negatives` can refuse mining under the centroid rule.
+    stage_1_4_positions : sequence of int, optional
+        Positives holding a Stage 1–4 oocyte. Given with ``stage_1_4_share``, each batch
+        draws that share of its positive slots from these and the rest from the other
+        positives, each pool from its own cycle.
+    stage_1_4_share : float, optional
+        Share of each batch's positive slots drawn from ``stage_1_4_positions``.
 
     Raises
     ------
@@ -121,7 +127,9 @@ class ForcedRatioBatchSampler:
         If either pool is empty, holds too few *distinct* positions to fill its
         per-batch quota, or overlaps the other; if ``batch_size`` is not positive; if
         ``positive_fraction`` would round to zero positives or to a whole batch of them;
-        or if ``label_rule`` is unknown. The distinctness and overlap checks matter
+        or if ``label_rule`` is unknown. Likewise if only one of the Stage 1–4 arguments
+        is given, if they name a position that is not positive, or if the share leaves
+        either positive pool without a slot or too few distinct tiles for its slots. The distinctness and overlap checks matter
         because every draw site fills a batch with distinct positions, so a pool padded
         with repeats -- or pools sharing a position -- makes the batch unsatisfiable and
         would otherwise spin the draw loops forever.
@@ -143,6 +151,8 @@ class ForcedRatioBatchSampler:
         seed: int = DEFAULT_SEED,
         composition_log_path: str | Path | None = None,
         label_rule: str = LABEL_RULE_AREA,
+        stage_1_4_positions: Sequence[int] | None = None,
+        stage_1_4_share: float | None = None,
     ) -> None:
         if not positive_positions:
             raise ValueError("positive_positions is empty; nothing to oversample")
@@ -201,6 +211,9 @@ class ForcedRatioBatchSampler:
                 "raise positive_fraction"
             )
 
+        self._stage_1_4_share = stage_1_4_share
+        self._positive_cycles = self._build_positive_cycles(stage_1_4_positions, stage_1_4_share)
+
         if batches_per_epoch is not None and int(batches_per_epoch) <= 0:
             raise ValueError("batches_per_epoch must be positive")
         self._explicit_batches_per_epoch = (
@@ -209,7 +222,6 @@ class ForcedRatioBatchSampler:
         self._batches_per_epoch = 0
 
         self._rng = random.Random(seed)
-        self._positive_cycle: list[int] = []
         self._epoch = 0
         self._hard_negatives: list[int] = []
         self._hard_negative_share = 0.0
@@ -287,7 +299,7 @@ class ForcedRatioBatchSampler:
         try:
             for batch_index in range(self._batches_per_epoch):
                 seen: set[int] = set()
-                positives = self._draw_positives(seen)
+                stage_1_4, positives = self._draw_positives(seen)
                 hard = self._draw_hard_negatives(
                     round(self._n_negative * self._hard_negative_share), seen
                 )
@@ -303,7 +315,7 @@ class ForcedRatioBatchSampler:
                     )
                 self._rng.shuffle(batch)
                 self._record(records, epoch, batch_index, len(positives), len(hard),
-                             len(uniform))
+                             len(uniform), len(stage_1_4))
                 yield batch
         finally:
             # An epoch abandoned by break, early stopping or a killed DataLoader must
@@ -424,36 +436,46 @@ class ForcedRatioBatchSampler:
             raise ValueError("no batches drawn yet; iterate the sampler first")
         return self._total_positive / self._total_sampled
 
-    def _draw_positives(self, seen: set[int]) -> list[int]:
-        """Take the next positives from a reshuffling cycle over the positive pool.
-
-        A candidate already in this batch is set aside and pushed back onto the cycle
-        afterwards, rather than dropped: without that, a batch straddling the cycle
-        boundary could re-draw a position it had already taken, and dropping it outright
-        would bias the even coverage the cycle exists to provide.
-        """
-        drawn: list[int] = []
-        deferred: list[int] = []
-        attempts = 0
-        limit = 2 * len(self._positives) + self._n_positive
-        while len(drawn) < self._n_positive:
-            attempts += 1
-            if attempts > limit:
-                raise RuntimeError(
-                    f"could not draw {self._n_positive} distinct positives in {limit} "
-                    "attempts; the positive pool cannot fill a batch"
+    def _build_positive_cycles(
+        self, stage_1_4_positions: Sequence[int] | None, stage_1_4_share: float | None
+    ) -> list[_PositiveCycle]:
+        if (stage_1_4_positions is None) != (stage_1_4_share is None):
+            raise ValueError("stage_1_4_positions and stage_1_4_share must be given together")
+        if stage_1_4_positions is None or stage_1_4_share is None:
+            return [_PositiveCycle(self._positives, self._n_positive)]
+        if not 0.0 < stage_1_4_share < 1.0:
+            raise ValueError("stage_1_4_share must be in the open interval (0, 1)")
+        stage_1_4 = set(stage_1_4_positions)
+        stray = stage_1_4 - set(self._positives)
+        if stray:
+            raise ValueError(
+                f"{len(stray)} Stage 1–4 position(s) are not positive (e.g. {sorted(stray)[:3]})"
+            )
+        n_stage_1_4 = round(self._n_positive * stage_1_4_share)
+        if n_stage_1_4 == 0 or n_stage_1_4 >= self._n_positive:
+            raise ValueError(
+                f"stage_1_4_share {stage_1_4_share} gives {n_stage_1_4} of "
+                f"{self._n_positive} positive slots; choose a share that leaves at least "
+                "one slot for each positive pool"
+            )
+        others = [position for position in self._positives if position not in stage_1_4]
+        cycles = [
+            _PositiveCycle([p for p in self._positives if p in stage_1_4], n_stage_1_4),
+            _PositiveCycle(others, self._n_positive - n_stage_1_4),
+        ]
+        for name, cycle in zip(("Stage 1–4", "other"), cycles):
+            if len(set(cycle.pool)) < cycle.per_batch:
+                raise ValueError(
+                    f"{len(set(cycle.pool))} distinct {name} positive(s) cannot fill "
+                    f"{cycle.per_batch} slots per batch; lower stage_1_4_share or batch_size"
                 )
-            if not self._positive_cycle:
-                self._positive_cycle = self._positives[:]
-                self._rng.shuffle(self._positive_cycle)
-            candidate = self._positive_cycle.pop()
-            if candidate in seen:
-                deferred.append(candidate)
-                continue
-            drawn.append(candidate)
-            seen.add(candidate)
-        self._positive_cycle.extend(deferred)
-        return drawn
+        return cycles
+
+    def _draw_positives(self, seen: set[int]) -> tuple[list[int], list[int]]:
+        """Draw each positive pool's slots; return the Stage 1–4 draw and all positives."""
+        draws = [cycle.draw(seen, self._rng) for cycle in self._positive_cycles]
+        stage_1_4 = draws[0] if len(draws) > 1 else []
+        return stage_1_4, [position for draw in draws for position in draw]
 
     def _draw_hard_negatives(self, wanted: int, seen: set[int]) -> list[int]:
         if wanted <= 0 or not self._hard_negatives:
@@ -508,18 +530,21 @@ class ForcedRatioBatchSampler:
         n_positive: int,
         n_hard_negative: int,
         n_uniform_negative: int,
+        n_stage_1_4_positive: int,
     ) -> None:
-        records.append(
-            {
-                "epoch": epoch,
-                "batch_index": batch_index,
-                "batch_size": n_positive + n_hard_negative + n_uniform_negative,
-                "n_positive": n_positive,
-                "n_negative": n_hard_negative + n_uniform_negative,
-                "n_hard_negative": n_hard_negative,
-                "requested_positive_fraction": self._positive_fraction,
-            }
-        )
+        record = {
+            "epoch": epoch,
+            "batch_index": batch_index,
+            "batch_size": n_positive + n_hard_negative + n_uniform_negative,
+            "n_positive": n_positive,
+            "n_negative": n_hard_negative + n_uniform_negative,
+            "n_hard_negative": n_hard_negative,
+            "requested_positive_fraction": self._positive_fraction,
+        }
+        if self._stage_1_4_share is not None:
+            record["n_stage_1_4_positive"] = n_stage_1_4_positive
+            record["requested_stage_1_4_share"] = self._stage_1_4_share
+        records.append(record)
         self._total_positive += n_positive
         self._total_sampled += n_positive + n_hard_negative + n_uniform_negative
 
@@ -530,3 +555,37 @@ class ForcedRatioBatchSampler:
         with self._composition_log_path.open("a", encoding="utf-8") as fp:
             for record in records:
                 fp.write(json.dumps(record) + "\n")
+
+
+class _PositiveCycle:
+    """A reshuffling cycle over one positive pool, filling a fixed number of slots."""
+
+    def __init__(self, pool: list[int], per_batch: int) -> None:
+        self.pool = pool
+        self.per_batch = per_batch
+        self._cycle: list[int] = []
+
+    def draw(self, seen: set[int], rng: random.Random) -> list[int]:
+        drawn: list[int] = []
+        deferred: list[int] = []
+        attempts = 0
+        limit = 2 * len(self.pool) + self.per_batch
+        while len(drawn) < self.per_batch:
+            attempts += 1
+            if attempts > limit:
+                raise RuntimeError(
+                    f"could not draw {self.per_batch} distinct positives in {limit} "
+                    "attempts; the positive pool cannot fill a batch"
+                )
+            if not self._cycle:
+                self._cycle = self.pool[:]
+                rng.shuffle(self._cycle)
+            candidate = self._cycle.pop()
+            if candidate in seen:
+                # Deferred, not dropped, to keep coverage even.
+                deferred.append(candidate)
+                continue
+            drawn.append(candidate)
+            seen.add(candidate)
+        self._cycle.extend(deferred)
+        return drawn
