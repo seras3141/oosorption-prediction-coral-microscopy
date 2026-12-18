@@ -20,6 +20,7 @@ from src.modeling.evaluate_tile_classifier import (
     select_threshold,
     _ambiguous_counts,
     _bootstrap_intervals,
+    _observed_oosorption_share,
     _observed_positive_fraction,
     _point_metrics,
     _sha256,
@@ -669,3 +670,45 @@ def test_results_hash_the_manifest_the_run_used_not_the_default(tmp_path: Path) 
 
     assert results["split_manifest_version"] == "cv-v1-fold1"
     assert results["split_manifest_sha256"] == hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+
+def test_observed_oosorption_share_comes_from_the_log(tmp_path: Path) -> None:
+    record = {"n_positive": 4, "batch_size": 16, "n_stage_1_4_positive": 1}
+    (tmp_path / "batch_composition.jsonl").write_text(
+        "\n".join(json.dumps(record) for _ in range(10)), encoding="utf-8"
+    )
+
+    assert _observed_oosorption_share(tmp_path) == pytest.approx(0.25)
+
+
+def test_observed_oosorption_share_is_none_when_not_sampling_by_stage(tmp_path: Path) -> None:
+    (tmp_path / "batch_composition.jsonl").write_text(
+        json.dumps({"n_positive": 4, "batch_size": 16}), encoding="utf-8"
+    )
+
+    assert _observed_oosorption_share(tmp_path) is None
+    assert _observed_oosorption_share(tmp_path / "missing") is None
+
+
+def test_results_record_the_requested_and_delivered_oosorption_share(tmp_path: Path) -> None:
+    from src.modeling.evaluate_tile_classifier import _build_results
+    from src.modeling.train_tile_classifier import TrainingConfig
+
+    record = {"n_positive": 4, "batch_size": 16, "n_stage_1_4_positive": 2}
+    (tmp_path / "batch_composition.jsonl").write_text(json.dumps(record), encoding="utf-8")
+    results = _build_results(
+        config=TrainingConfig(architecture="resnet18", tile_size=512, oosorption_share=0.5),
+        checkpoint={"epoch": 3},
+        metrics={},
+        ambiguous={"val": 0, "test": 0},
+        decision_threshold=0.5,
+        threshold_selection="validation_f1",
+        bootstrap_samples=10,
+        run_path=tmp_path,
+        checkpoint_path=tmp_path / "checkpoint.pt",
+        predictions_path=tmp_path / "predictions_eval_area0500.csv",
+        scoring_area_fraction=0.05,
+        rescored=False,
+    )
+
+    assert (results["oosorption_share"], results["oosorption_share_observed"]) == (0.5, 0.5)

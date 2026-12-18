@@ -18,4 +18,5 @@ FIELDS_ADDED_LATER: MappingProxyType[str, Any] = MappingProxyType({
     "excluded_cuts": (),
     "known_empty_cuts": (),
     "cut_exclusions_applied": False,
+    "oosorption_share": None,
 })

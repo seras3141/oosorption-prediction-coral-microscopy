@@ -597,22 +597,24 @@ def oocytes_sha256(per_oocyte: pd.DataFrame) -> str:
 
 def shared_run_config(summaries: list[dict[str, Any]]) -> dict[str, Any]:
     """The training config the runs share; refuse any field the runs record differently."""
+    added_later = json.loads(json.dumps(
+        {key: value for key, value in FIELDS_ADDED_LATER.items() if key not in REPLICATE_FIELDS}))
+    configs = {summary["cv_run_id"]: {**added_later, **summary["run_config"]}
+               for summary in summaries}
     shared: dict[str, Any] = {}
-    for key in sorted(set().union(*(summary["run_config"] for summary in summaries))):
-        lacking = sorted(summary["cv_run_id"] for summary in summaries
-                         if key not in summary["run_config"])
+    for key in sorted(set().union(*configs.values())):
+        lacking = sorted(run for run, config in configs.items() if key not in config)
         if lacking:
             raise ValueError(f"{', '.join(lacking)} record no {key}, which other runs do; "
                              "their configs cannot be compared, and rescoring does not help")
         runs_by_value: dict[str, list[str]] = {}
-        for summary in summaries:
-            value = json.dumps(summary["run_config"][key], sort_keys=True)
-            runs_by_value.setdefault(value, []).append(summary["cv_run_id"])
+        for run, config in configs.items():
+            runs_by_value.setdefault(json.dumps(config[key], sort_keys=True), []).append(run)
         if len(runs_by_value) > 1:
             sides = "; ".join(f"{value} in {', '.join(runs)}"
                               for value, runs in sorted(runs_by_value.items()))
             raise ValueError(f"the runs were trained differently: {key} is {sides}")
-        shared[key] = summaries[0]["run_config"][key]
+        shared[key] = next(iter(configs.values()))[key]
     return shared
 
 

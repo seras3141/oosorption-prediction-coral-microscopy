@@ -42,6 +42,7 @@ CONFIG_FIELDS = {
     "hard_negative_mining": (bool,), "warmup_epochs": (int,),
     "hard_negative_pool_fraction": NUMBER, "hard_negative_share": NUMBER,
     "head_hidden_dim": (int,), "head_dropout": NUMBER, "quadrant_pooling": (str,),
+    "oosorption_share": OPTIONAL_NUMBER,
 }
 SUMMARY_FIELDS = {("auprc", "mean"): OPTIONAL_NUMBER, ("auprc_lift", "mean"): OPTIONAL_NUMBER}
 FOLD_FIELDS = {"fold": (int,), "auprc": OPTIONAL_NUMBER, "best_epoch": (int, type(None))}
