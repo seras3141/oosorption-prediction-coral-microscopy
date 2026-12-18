@@ -63,7 +63,7 @@ def canonical_geometry(geometry: dict[str, Any]) -> Polygon | MultiPolygon:
         raise ValueError(f"geometry is a {type(geometry).__name__}, not a GeoJSON object")
     try:
         parts = []
-        for shell, holes in _shells_and_holes(geometry):
+        for shell, holes in drawn_outlines(geometry):
             part = _cut_holes(_single_outline(shell), holes)
             if part is not None:
                 parts.append(part)
@@ -77,7 +77,7 @@ def canonical_geometry(geometry: dict[str, Any]) -> Polygon | MultiPolygon:
 
 
 def _single_outline(shell: Ring) -> Polygon | None:
-    outline = _one_piece(_polygons_in(make_valid(Polygon(shell))))
+    outline = _one_piece(polygonal_parts(make_valid(Polygon(shell))))
     if outline is None:
         return None
     filled_area = Polygon(outline.exterior).area
@@ -96,7 +96,7 @@ def _cut_holes(outline: Polygon | None, holes: list[Ring]) -> Polygon | None:
     if outline is None or not usable:
         return outline
     cut = unary_union([make_valid(Polygon(hole)) for hole in usable])
-    return _one_piece(_polygons_in(outline.difference(cut)))
+    return _one_piece(polygonal_parts(outline.difference(cut)))
 
 
 def _one_piece(pieces: list[Polygon]) -> Polygon | None:
@@ -117,7 +117,8 @@ def _one_piece(pieces: list[Polygon]) -> Polygon | None:
     return large[0]
 
 
-def _shells_and_holes(geometry: dict[str, Any]) -> list[tuple[Ring, list[Ring]]]:
+def drawn_outlines(geometry: dict[str, Any]) -> list[tuple[Ring, list[Ring]]]:
+    """Each drawn outline's shell and holes, as read from a GeoJSON geometry, unrepaired."""
     geometry_type = geometry.get("type")
     coordinates = geometry.get("coordinates")
     if geometry_type not in SUPPORTED_GEOMETRY_TYPES:
@@ -151,9 +152,10 @@ def _points(ring: list) -> Ring:
     return points
 
 
-def _polygons_in(geometry: BaseGeometry) -> list[Polygon]:
+def polygonal_parts(geometry: BaseGeometry) -> list[Polygon]:
+    """The non-empty Polygons in a geometry, collections flattened."""
     if geometry.geom_type == "Polygon":
         return [geometry] if geometry.area > 0.0 else []
     if hasattr(geometry, "geoms"):
-        return [polygon for member in geometry.geoms for polygon in _polygons_in(member)]
+        return [polygon for member in geometry.geoms for polygon in polygonal_parts(member)]
     return []
