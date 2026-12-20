@@ -633,3 +633,13 @@ def test_the_fields_added_later_cannot_be_changed_in_place() -> None:
     with pytest.raises(TypeError):
         FIELDS_ADDED_LATER["quadrant_pooling"] = "max"
 
+
+
+def test_a_summary_scored_before_a_field_was_added_compares_with_one_scored_after(
+    tmp_path: Path,
+) -> None:
+    before = HeldOutRun(tmp_path / "a", cv_run_id="seed42").score().summary
+    del before["run_config"]["oosorption_share"]
+    after = HeldOutRun(tmp_path / "b", cv_run_id="seed43", seed=43).score().summary
+
+    assert noise_floor([before, after])["run_config"]["oosorption_share"] is None

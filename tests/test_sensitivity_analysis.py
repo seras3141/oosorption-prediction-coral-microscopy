@@ -318,3 +318,14 @@ def test_two_runs_without_evaluation_fields_are_not_grouped_together():
     analysis = sa.analyse(runs)
     assert analysis["studies"] == []
     assert len(analysis["unusable"]) == 3
+
+
+def test_study_ids_are_those_given_before_the_oosorption_share_existed():
+    assert sa.study_key(_run("ref", [0.80, 0.90])) == "e8148221"
+
+
+def test_an_oosorption_share_run_is_compared_with_the_no_share_reference():
+    study = _only_study([*_floor_runs(), _run("share", [0.85, 0.95], oosorption_share=0.25)])
+
+    [row] = study["rows"]
+    assert (row["parameter"], row["value"], row["reference_value"]) == ("oosorption_share", 0.25, None)

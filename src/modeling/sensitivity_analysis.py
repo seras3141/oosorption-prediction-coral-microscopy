@@ -27,6 +27,7 @@ DEFAULTS: dict[str, Any] = {
     "head_hidden_dim": 512,
     "head_dropout": 0.25,
     "quadrant_pooling": "mean",
+    "oosorption_share": None,
 }
 SWEPT_PARAMETERS = ("lr", *DEFAULTS)
 MINING_SETTINGS = ("warmup_epochs", "hard_negative_pool_fraction", "hard_negative_share")
@@ -40,7 +41,7 @@ REQUIRED_CONFIG_FIELDS = (
     "head_hidden_dim", "head_dropout", "seed", "num_workers", "max_train_slides",
     "max_batches_per_epoch", "max_val_tiles", "split_manifest_path", "split_manifest_sha256",
     "embedding_cache_dir", "embedding_cache_sha256", "quadrant_pooling", "excluded_cuts",
-    "known_empty_cuts", "cut_exclusions_applied", "output_dir",
+    "known_empty_cuts", "cut_exclusions_applied", "oosorption_share", "output_dir",
 )
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 

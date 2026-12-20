@@ -654,6 +654,21 @@ def _observed_positive_fraction(run_path: Path) -> float | None:
     return positives / total if total else None
 
 
+def _observed_oosorption_share(run_path: Path) -> float | None:
+    """Realised share of positives drawn from Stage 1–4 tiles, read back from the composition log."""
+    log_path = run_path / "batch_composition.jsonl"
+    if not log_path.exists():
+        return None
+    stage_1_4 = positives = 0
+    with log_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            record = json.loads(line)
+            if "n_stage_1_4_positive" in record:
+                stage_1_4 += record["n_stage_1_4_positive"]
+                positives += record["n_positive"]
+    return stage_1_4 / positives if positives else None
+
+
 def _build_results(
     config: TrainingConfig,
     checkpoint: dict[str, Any],
@@ -696,6 +711,8 @@ def _build_results(
         "threshold_selection": threshold_selection,
         "positive_fraction_per_batch": config.positive_fraction,
         "positive_fraction_observed": _observed_positive_fraction(run_path),
+        "oosorption_share": config.oosorption_share,
+        "oosorption_share_observed": _observed_oosorption_share(run_path),
         "hard_negative_mining": config.hard_negative_mining,
         "warmup_epochs": config.warmup_epochs,
         "hard_negative_pool_fraction": config.hard_negative_pool_fraction,

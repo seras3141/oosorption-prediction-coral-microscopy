@@ -109,6 +109,8 @@ class TrainingConfig:
     lr: float | None = None
     weight_decay: float = 1e-4
     positive_fraction: float = 0.25
+    #: None draws positives without regard to stage.
+    oosorption_share: float | None = None
     hard_negative_mining: bool = False
     warmup_epochs: int = 3
     hard_negative_pool_fraction: float = 0.25
@@ -185,6 +187,21 @@ class TrainingConfig:
             self.head_dropout = DEFAULT_HEAD_DROPOUT
         if not 0.0 <= self.head_dropout < 1.0:
             raise ValueError(f"head_dropout must be in [0, 1), got {self.head_dropout}")
+        if self.oosorption_share is not None:
+            if not 0.0 < self.oosorption_share < 1.0:
+                raise ValueError(
+                    f"oosorption_share must be in (0, 1), got {self.oosorption_share}"
+                )
+            if self.label_rule != LABEL_RULE_AREA:
+                raise ValueError("oosorption_share needs the area label rule")
+            positive_slots = round(self.batch_size * self.positive_fraction)
+            oosorption_slots = round(positive_slots * self.oosorption_share)
+            if not 0 < oosorption_slots < positive_slots:
+                raise ValueError(
+                    f"oosorption_share {self.oosorption_share} gives {oosorption_slots} of "
+                    f"{positive_slots} positive slots per batch; choose a share that leaves "
+                    "at least one slot for each positive pool"
+                )
         # json.dumps spells 0, 0.0, -0.0 differently.
         self.head_dropout = abs(float(self.head_dropout))
         if self.label_rule == LABEL_RULE_CENTROID:
@@ -626,6 +643,7 @@ def train(config: TrainingConfig) -> TrainingResult:
         seed=config.seed,
         composition_log_path=composition_staging,
         label_rule=config.label_rule,
+        **_stage_1_4_sampling(train_dataset, config),
     )
     train_loader = DataLoader(
         train_dataset, batch_sampler=sampler, num_workers=config.num_workers
@@ -804,6 +822,24 @@ def _cached_datasets(
         train_dataset,
         CachedEmbeddingDataset(splits["val"], cache, config.quadrant_pooling),
     )
+
+
+def _stage_1_4_sampling(dataset: TileClassificationDataset, config: TrainingConfig) -> dict[str, Any]:
+    """The sampler's Stage 1–4 arguments: positives with enough Stage 1–4 coverage."""
+    if config.oosorption_share is None:
+        return {}
+    index = dataset.index
+    coverage = index["stage_1_4_area_fraction"]
+    holds_stage_1_4 = (
+        (index["label"] == LABEL_POSITIVE)
+        & (coverage > 0.0)
+        & (coverage >= config.min_oocyte_area_fraction)
+    )
+    positions = [int(position) for position in index.index[holds_stage_1_4]]
+    if not positions:
+        raise ValueError("oosorption_share is set, but no training tile holds Stage 1–4")
+    LOG.info("Stage 1–4 positives: %d of %d", len(positions), int((index["label"] == LABEL_POSITIVE).sum()))
+    return {"stage_1_4_positions": positions, "stage_1_4_share": config.oosorption_share}
 
 
 def _check_mining_configuration(config: TrainingConfig) -> None:
